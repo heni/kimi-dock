@@ -167,7 +167,7 @@ Rules:
   record). Declared collision (§2): the bare word «вытеснение» is not
   used without one of the four qualifiers in either design doc —
   reason: one word for four mechanisms hid the machine-write refusal
-  defect (2026-11-29 omission hunt).
+  defect until the design review round.
 - **Run console** (_run panel_, _tier-1 run_) — the panel docked under the
   editor that runs the current file via `/bin/bash -c` with cwd = chat
   directory, streaming output, no stdin. Command resolution, later wins:
