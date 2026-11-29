@@ -148,6 +148,26 @@ Rules:
   dot-directories — `.venv/`, `.git/`, `.bin/` — are hidden from the
   artifact list but stay accessible to the FS gateway; `run.json` is a
   normal visible artifact). Parts: renderer (editor), main (FS gateway).
+- **Resource control** (*контроль ресурсов*) — the offline-chat
+  resource-envelope subsystem per design doc 2026-11-29 (pair to the
+  tooling doc): three axes — КОНТЕКСТ (heuristic local token counter
+  `chars/4` with API-usage autocalibration; class-based eviction of
+  derivable content; transcript retention 5000 messages / 10 МБ with
+  turn-collapse compression), ДИСК (watchdog per tooling doc §8 plus
+  the 2026-11-29 clarifications: initiated-vs-machine writes, dirty-set
+  sweep, TTL→layers→LRU order, active-window pointer pinning), ЗАДАЧИ
+  (unified process registry for tool `run` and run-панель; per-chat
+  queue with steering; stall-timeout; pid+start-time reaper). One
+  framework for all axes: quota → enforce → sweep → backstop; all caps
+  are named parameters with defaults and ranges (no nameless numbers),
+  LLM is absent from the control loop. The four-way terminology:
+  **оффлоад** (big tool content → disk with a pointer), **эвикция**
+  (derivable out of the request assembly), **ротация** (files off disk
+  by age/cap), **сжатие** (old turns collapsed into one fact-string
+  record). Declared collision (§2): the bare word «вытеснение» is not
+  used without one of the four qualifiers in either design doc —
+  reason: one word for four mechanisms hid the machine-write refusal
+  defect (2026-11-29 omission hunt).
 - **Run console** (_run panel_, _tier-1 run_) — the panel docked under the
   editor that runs the current file via `/bin/bash -c` with cwd = chat
   directory, streaming output, no stdin. Command resolution, later wins:
