@@ -161,13 +161,15 @@ Rules:
   framework for all axes: quota → enforce → sweep → backstop; all caps
   are named parameters with defaults and ranges (no nameless numbers),
   LLM is absent from the control loop. The four-way terminology:
-  **оффлоад** (big tool content → disk with a pointer), **эвикция**
-  (derivable out of the request assembly), **ротация** (files off disk
-  by age/cap), **сжатие** (old turns collapsed into one fact-string
-  record). Declared collision (§2): the bare word «вытеснение» is not
-  used without one of the four qualifiers in either design doc —
-  reason: one word for four mechanisms hid the machine-write refusal
-  defect until the design review round.
+  **выгрузка** (big tool content → disk with a pointer), **исключение из
+  сборки** (derivable out of the request assembly), **ротация** (files
+  off disk by age/cap), **сжатие** (old turns collapsed into one
+  fact-string record). Declared collision (§2): the bare word
+  «вытеснение» is not used without one of the four qualifiers in either
+  design doc — reason: one word for four mechanisms hid the machine-write
+  refusal defect until the design review round; the unassimilated calques
+  «эвикция» and «тумбстоун» are likewise avoided (исключение из сборки,
+  маркер устаревания).
 - **Run console** (_run panel_, _tier-1 run_) — the panel docked under the
   editor that runs the current file via `/bin/bash -c` with cwd = chat
   directory, streaming output, no stdin. Command resolution, later wins:
