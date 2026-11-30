@@ -110,7 +110,12 @@ Rules:
   (content edits only), `Conversation.hasPending` (stored derivative,
   `1/0` — counts `pending`/`syncing`/`failed` messages; the single predicate
   is `isUndelivered()` in `offlineManagerSchema.ts`), `Conversation.lastSeq`
-  (the seq counter). Parts: renderer storage, unit tests, e2e migration.
+  (the seq counter). Since 3.10.0 `syncing` is produced for real: the queue
+  persists it at dispatch (the sent messages are on the wire path), and the
+  startup **crash sweep** closes any turn still holding it — marked
+  delivered, one «Turn interrupted: the app restarted…» marker, never
+  re-sent (auto-resend is forbidden, RC §6.2). Parts: renderer storage,
+  unit tests, e2e migration.
 - **Draft** (_editor draft_) — an unsaved artifact edit held in the
   in-memory per-file draft store (3.5.9): write-through on keystrokes,
   restored on open, keyed `chatId` + NUL + `path` with the disk content as
@@ -148,6 +153,29 @@ Rules:
   dot-directories — `.venv/`, `.git/`, `.bin/` — are hidden from the
   artifact list but stay accessible to the FS gateway; `run.json` is a
   normal visible artifact). Parts: renderer (editor), main (FS gateway).
+- **Корректировка хода** (_turn steering_, в коде — «steering») — доставка
+  сообщения, отправленного во время хода своего чата, на ближайшей границе
+  вызова инструмента (3.10.0, RC §6.2, решение C.10 пары): всё пришедшее до
+  одной границы **склейка**-блоком (≤1 вставка на границу; renderer мержит
+  тексты в один блок, main мержит все блоки с прошлой границы в одну
+  вставку — `takeSteering` в `runHelpLoop`). Доставка фиксируется счётчиком
+  **`steerConsumed`** в done-событии стрима (сколько блоков рендерера ход
+  потребил); непотреблённые блоки возвращаются в очередь (`pending`) и
+  уходят следующим ходом — для хода без инструментов ближайшая граница это
+  конец хода. Пометка и регистрация блока идут под record lock после
+  успеха invoke'а, с проверкой живости стрима — иначе возможны гонки
+  «persist-vs-handshake» (пометка о доставке раньше самой доставки).
+  _Не путать с:_ прерыванием хода (■ — обрыв, §6.2).
+- **Реестр бюджетов** (_budget registry_) — единый источник параметров
+  контроля ресурсов (3.10.0, RC §8): L0 — значения по умолчанию кода
+  (`src/main/budgets.ts`, 40 параметров трёх осей: имя, ось, вид, дефолт,
+  диапазон, единица), L1 — переопределения в `settings.json` → `budgets`
+  (кламп к ближайшему легальному значению с видимым предупреждением,
+  взаимные ограничения: `serviceBudgetPerChatMB` ≥ сумме слоёв,
+  `contextWarnSoft` < `contextWarnHard`; загрузка толерантна per-key,
+  сохранение строгое), L2 — редактор «Resource Limits» в Settings →
+  Advanced, рендерящийся из реестра через `get-budgets`. Пользовательских
+  бюджетов на чат нет (одинаковые лимиты для всех чатов, RC §2).
 - **Resource control** (*контроль ресурсов*) — the offline-chat
   resource-envelope subsystem per design doc 2026-11-29 (pair to the
   tooling doc): three axes — КОНТЕКСТ (heuristic local token counter
