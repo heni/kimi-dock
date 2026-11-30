@@ -10,7 +10,6 @@ interface AppSettings {
   forceOfflineMode: boolean
   autoSaveConversations: boolean
   saveHistory: boolean
-  maxHistoryDays: number
   launchOnStartup: boolean
   minimizeToTray: boolean
   desktopNotifications: boolean
@@ -18,8 +17,8 @@ interface AppSettings {
   fontSize: 'small' | 'medium' | 'large'
   spellCheck: boolean
   hardwareAcceleration: boolean
-  cacheSize: number
   workspaceRoot: string
+  budgets?: Record<string, number | boolean>
 }
 
 interface OAuthStatus {
@@ -33,7 +32,6 @@ const defaultSettings: AppSettings = {
   forceOfflineMode: false,
   autoSaveConversations: true,
   saveHistory: true,
-  maxHistoryDays: 30,
   launchOnStartup: false,
   minimizeToTray: true,
   desktopNotifications: true,
@@ -41,12 +39,100 @@ const defaultSettings: AppSettings = {
   fontSize: 'medium',
   spellCheck: true,
   hardwareAcceleration: true,
-  cacheSize: 0,
-  workspaceRoot: ''
+  workspaceRoot: '',
+  budgets: {}
 }
 
 // Available endpoints removed: offline chat now uses the Kimi Code OAuth
 // session (https://api.kimi.com/coding/v1) instead of Moonshot API keys.
+
+// The budget registry rows served by main (design doc 2026-11-29 §8); the
+// L2 editor renders its fields from this table, never from its own copy.
+interface BudgetParamMeta {
+  name: string
+  axis: 'disk' | 'context' | 'tasks'
+  kind: 'bool' | 'int' | 'ratio' | 'float'
+  def: number | boolean
+  min: number
+  max: number
+  unit: string
+}
+
+interface BudgetsInfo {
+  params: BudgetParamMeta[]
+  values: Record<string, number | boolean>
+  warnings: string[]
+}
+
+const BUDGET_AXIS_TITLES: Record<BudgetParamMeta['axis'], string> = {
+  disk: 'Disk',
+  context: 'Context',
+  tasks: 'Tasks'
+}
+
+// One numeric budget row: the input holds a local draft and commits on
+// blur/Enter (a clamp mid-keystroke would fight the user), Escape reverts.
+function BudgetNumberRow({
+  param,
+  value,
+  onCommit
+}: {
+  param: BudgetParamMeta
+  value: number
+  onCommit: (next: number) => void
+}): React.JSX.Element {
+  const [draft, setDraft] = useState(String(value))
+  useEffect(() => setDraft(String(value)), [value])
+  const inputId = `budget-${param.name}`
+
+  const commit = (): void => {
+    // An empty field means "leave it" — reverting the draft, not committing
+    // Number('') === 0 (which would clamp to the minimum with a spurious
+    // warning downstream).
+    if (draft.trim().length === 0) {
+      setDraft(String(value))
+      return
+    }
+    const parsed = Number(draft)
+    if (Number.isFinite(parsed) && parsed !== value) {
+      onCommit(parsed)
+    } else {
+      setDraft(String(value))
+    }
+  }
+
+  return (
+    <div className="setting-item budget-row">
+      <label
+        htmlFor={inputId}
+        title={`${param.name} — default ${String(param.def)}${param.unit ? ` ${param.unit}` : ''}`}
+      >
+        <span>{param.name}</span>
+        <small>
+          {param.min}…{param.max}
+          {param.unit ? ` ${param.unit}` : ''} · default {String(param.def)}
+        </small>
+      </label>
+      <input
+        id={inputId}
+        type="number"
+        value={draft}
+        min={param.min}
+        max={param.max}
+        step={param.kind === 'int' ? 1 : 0.05}
+        onChange={(e) => setDraft(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            commit()
+          }
+          if (e.key === 'Escape') setDraft(String(value))
+        }}
+      />
+    </div>
+  )
+}
 
 export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.Element | null {
   const [settings, setSettings] = useState<AppSettings>(defaultSettings)
@@ -69,6 +155,10 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
   const [oauthMessage, setOauthMessage] = useState<string | null>(null)
   const [verificationUrl, setVerificationUrl] = useState<string | null>(null)
   const [userCode, setUserCode] = useState<string | null>(null)
+  // The budget registry snapshot for the Resource limits editor (L2).
+  const [budgetsInfo, setBudgetsInfo] = useState<BudgetsInfo | null>(null)
+  // Clamps/fixes reported by the last save — shown inline, not silently.
+  const [budgetWarnings, setBudgetWarnings] = useState<string[]>([])
 
   useEffect(() => {
     if (isOpen) {
@@ -144,6 +234,14 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
 
       // Load storage info
       await loadStorageInfo()
+
+      // Load the budget registry (L2 editor data)
+      try {
+        const info = (await window.api?.getBudgets?.()) as BudgetsInfo | undefined
+        if (info) setBudgetsInfo(info)
+      } catch (error) {
+        console.error('Failed to load budget registry:', error)
+      }
     } catch (error) {
       console.error('Failed to load settings:', error)
     } finally {
@@ -171,6 +269,15 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
       const result = await window.api?.saveSettings?.(newSettings)
       if (result?.success) {
         setSettings(newSettings)
+        setBudgetWarnings(result.warnings ?? [])
+        // Main clamps out-of-range values before storing — re-fetch the
+        // effective values so the rows show what is actually in force.
+        try {
+          const info = (await window.api?.getBudgets?.()) as BudgetsInfo | undefined
+          if (info) setBudgetsInfo(info)
+        } catch (error) {
+          console.error('Failed to reload budget registry:', error)
+        }
         setSaveStatus('saved')
         setTimeout(() => setSaveStatus('idle'), 2000)
       } else {
@@ -189,6 +296,15 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
     const newSettings = { ...settings, [key]: value }
     setSettings(newSettings) // Optimistic update
     await saveSettings(newSettings)
+  }
+
+  const handleBudgetCommit = async (name: string, value: number | boolean): Promise<void> => {
+    const overrides = { ...(settings.budgets ?? {}) }
+    const def = budgetsInfo?.params.find((p) => p.name === name)?.def
+    // Back to the default → drop the override so the file stays minimal.
+    if (value === def) delete overrides[name]
+    else overrides[name] = value
+    await handleSettingChange('budgets', overrides)
   }
 
   const handleChooseWorkspace = async (): Promise<void> => {
@@ -772,6 +888,63 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
                       />
                       <span className="toggle-slider"></span>
                     </label>
+                  </div>
+
+                  <div className="budgets-section">
+                    <h4>Resource Limits</h4>
+                    <p className="budgets-note">
+                      Resource-control parameters (context, disk, active tasks). Values outside a
+                      parameter&rsquo;s range are clamped to the nearest legal value — the fix is
+                      reported here, never applied silently. All limits are shared across chats.
+                    </p>
+                    {(['disk', 'context', 'tasks'] as const).map((axis) => {
+                      const rows = budgetsInfo?.params.filter((p) => p.axis === axis) ?? []
+                      if (rows.length === 0) return null
+                      return (
+                        <div key={axis} className="budget-axis-group">
+                          <h5>{BUDGET_AXIS_TITLES[axis]}</h5>
+                          {rows.map((param) =>
+                            param.kind === 'bool' ? (
+                              <div className="setting-item" key={param.name}>
+                                <label>
+                                  <span>{param.name}</span>
+                                  <small>
+                                    Master switch — off disables enforcement and rotation
+                                  </small>
+                                </label>
+                                <label className="toggle">
+                                  <input
+                                    type="checkbox"
+                                    checked={Boolean(budgetsInfo?.values[param.name] ?? param.def)}
+                                    onChange={(e) =>
+                                      void handleBudgetCommit(param.name, e.target.checked)
+                                    }
+                                  />
+                                  <span className="toggle-slider"></span>
+                                </label>
+                              </div>
+                            ) : (
+                              <BudgetNumberRow
+                                key={param.name}
+                                param={param}
+                                value={Number(budgetsInfo?.values[param.name] ?? param.def)}
+                                onCommit={(next) => void handleBudgetCommit(param.name, next)}
+                              />
+                            )
+                          )}
+                        </div>
+                      )
+                    })}
+                    {[...new Set([...(budgetsInfo?.warnings ?? []), ...budgetWarnings])].length >
+                      0 && (
+                      <ul className="budget-warnings">
+                        {[...new Set([...(budgetsInfo?.warnings ?? []), ...budgetWarnings])].map(
+                          (warning) => (
+                            <li key={warning}>⚠️ {warning}</li>
+                          )
+                        )}
+                      </ul>
+                    )}
                   </div>
 
                   <div className="info-section">

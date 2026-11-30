@@ -403,3 +403,106 @@ test('a tool call without an id aborts the loop', async () => {
   const streamRound = async () => toolRound([{ id: '', name: 'get_run_json', arguments: '{}' }])
   await assert.rejects(runHelpLoop(streamRound, deps(), 'm', []), /Malformed tool call/)
 })
+
+// --- turn steering (design doc 2026-11-29 §6.2) ---
+
+test('steering: a waiting correction is delivered at the tool-call boundary', async () => {
+  const seen = []
+  const streamRound = async (body) => {
+    seen.push(body)
+    if (seen.length === 1) {
+      return toolRound([{ id: 'call_1', name: 'list_artifacts', arguments: '{}' }])
+    }
+    return contentRound('done')
+  }
+  // One block waits while the first round runs.
+  const result = await runHelpLoop(streamRound, deps(), 'm', [{ role: 'user', content: 'help' }], {
+    takeSteering: () => 'actually, check src/'
+  })
+  assert.equal(result, 'done')
+  // Round 2's body carries the correction as ONE user message after the
+  // tool results — the same turn continues with it.
+  const second = seen[1].messages
+  assert.equal(second[second.length - 1].role, 'user')
+  assert.equal(second[second.length - 1].content, 'actually, check src/')
+  // Round 1 never saw it (it was queued during round 1).
+  assert.equal(seen[0].messages.length, 1)
+})
+
+test('steering: nothing waiting → no insertion, and takeSteering is not called again', async () => {
+  const seen = []
+  let pulls = 0
+  const streamRound = async (body) => {
+    seen.push(body)
+    if (seen.length === 1) {
+      return toolRound([{ id: 'call_1', name: 'list_artifacts', arguments: '{}' }])
+    }
+    return contentRound('done')
+  }
+  await runHelpLoop(streamRound, deps(), 'm', [{ role: 'user', content: 'help' }], {
+    takeSteering: () => {
+      pulls += 1
+      return null
+    }
+  })
+  assert.equal(pulls, 1) // one boundary, one pull, no insertion
+  assert.equal(seen[1].messages.length, 3)
+})
+
+test('steering: several waiting blocks arrive as ONE insertion per boundary', async () => {
+  const seen = []
+  const streamRound = async (body) => {
+    seen.push(body)
+    if (seen.length <= 2) {
+      return toolRound([{ id: `call_${seen.length}`, name: 'list_artifacts', arguments: '{}' }])
+    }
+    return contentRound('done')
+  }
+  // The producer side (main) merges every block queued since the last
+  // boundary into a single string before the hook returns it — emulate that
+  // contract: the hook returns at most one string per call.
+  const waiting = ['first', 'second']
+  await runHelpLoop(streamRound, deps(), 'm', [{ role: 'user', content: 'help' }], {
+    takeSteering: () => (waiting.length > 0 ? waiting.shift() : null)
+  })
+  const afterFirstBoundary = seen[1].messages
+  assert.equal(afterFirstBoundary[afterFirstBoundary.length - 1].content, 'first')
+  const afterSecondBoundary = seen[2].messages
+  assert.equal(afterSecondBoundary[afterSecondBoundary.length - 1].content, 'second')
+  // Two boundaries → two single insertions (plus the original user message):
+  // each insertion sits right after a tool result, never two at one boundary.
+  const users = seen[2].messages.filter((m) => m.role === 'user').map((m) => m.content)
+  assert.deepEqual(users, ['help', 'first', 'second'])
+})
+
+test('steering: a block arriving after the last tool boundary is never pulled', async () => {
+  const seen = []
+  let lateBlock = null // queued while the final content round streams
+  const streamRound = async (body) => {
+    seen.push(body)
+    if (seen.length === 1) {
+      return toolRound([{ id: 'call_1', name: 'list_artifacts', arguments: '{}' }])
+    }
+    // The final (content) round starts — the user sends a correction while
+    // it streams: after the last tool-call boundary, so no boundary is left.
+    lateBlock = 'late correction'
+    return contentRound('done')
+  }
+  let pulls = 0
+  await runHelpLoop(streamRound, deps(), 'm', [{ role: 'user', content: 'help' }], {
+    takeSteering: () => {
+      pulls += 1
+      const value = lateBlock
+      lateBlock = null
+      return value
+    }
+  })
+  // Pulled exactly once (at the only boundary, before the correction
+  // existed); the late block is never pulled — the content round ends the
+  // loop. That is what main reports via steerConsumed: it stays unconsumed
+  // and the renderer re-queues it as the next turn.
+  assert.equal(pulls, 1)
+  assert.equal(lateBlock, 'late correction')
+  const second = seen[1].messages
+  assert.equal(second[second.length - 1].role, 'tool')
+})

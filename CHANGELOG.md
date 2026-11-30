@@ -5,6 +5,55 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.0] - 2026-11-30
+
+### Added
+
+- **Per-chat send queues** — the offline chat's global serial queue is
+  gone: each conversation's turn runs independently, so a reply in one
+  chat never blocks another (design doc 2026-11-29 §6.2, decision C.10
+  of the tooling doc). Streaming state is per-chat: the typing
+  indicator, the provisional bubble and the ■ stop button all follow
+  the conversation they belong to.
+- **Turn steering (corrections mid-turn)** — a message sent while its
+  own chat's turn is running is delivered to the model at the next
+  tool-call boundary: everything queued before one boundary merges into
+  a single correction block (at most one insertion per boundary), and
+  the agent loop continues the same turn with it. Blocks the turn ended
+  before delivering return to the queue and go out as the next turn —
+  for a tool-less turn the nearest boundary is the turn's end. The
+  consumed/unconsumed split is settled by a count in the stream's done
+  event, so delivery state is exact, never guessed.
+- **Crash semantics for interrupted turns** — a message that left the
+  queue is now persisted as `syncing` (in flight), distinct from merely
+  queued. At startup every conversation holding `syncing` messages is
+  closed honestly: the messages stay visible as delivered (the app
+  never re-sends them automatically — their requests consumed quota),
+  and one marker records the interruption in the transcript; queued
+  messages stay queued. Failures and stop-before-dispatch return
+  in-flight messages to the queue, as before.
+- **Budget registry (L0/L1/L2)** — every resource-control parameter of
+  the resource-control design doc §8 (all three axes: disk, context,
+  tasks) lives in one registry with a name, default and valid range —
+  no nameless numbers. L1 overrides go in `settings.json` under
+  `budgets`; out-of-range values are clamped to the nearest legal value
+  with a visible warning (returned by the save API, logged by main,
+  shown inline by the editor), never applied silently. Mutual
+  constraints hold after resolution: `serviceBudgetPerChatMB` is at
+  least the sum of the layer limits, and `contextWarnSoft` stays below
+  `contextWarnHard`. L2: a "Resource Limits" section in Settings →
+  Advanced renders the registry (grouped by axis) with per-parameter
+  editors; values back at default drop the override.
+
+### Removed
+
+- **Dead settings `cacheSize` and `maxHistoryDays`** — removed by
+  migration, not inherited (design doc 2026-11-29 A.4): `settings.json`
+  still holding either key is rewritten without it on load. Chat
+  auto-deletion does not exist (`maxHistoryDays` had nothing to drive),
+  and the cache setting never drove anything. The orphaned
+  `clearOldConversations` store method goes with them.
+
 ## [3.9.4] - 2026-11-28
 
 ### Added

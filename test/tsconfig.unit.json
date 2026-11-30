@@ -23,6 +23,7 @@
     "../src/main/chatStream.ts",
     "../src/main/runHelp.ts",
     "../src/main/workspace.ts",
-    "../src/main/runner.ts"
+    "../src/main/runner.ts",
+    "../src/main/budgets.ts"
   ]
 }

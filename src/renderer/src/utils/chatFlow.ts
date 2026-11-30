@@ -1,6 +1,8 @@
 // Send-flow transformations for the offline chat: the pure logic behind the
-// serial send queue. No React, no IndexedDB — unit tests compile this module
-// with the project's tsc and run it under node:test (see npm run test:unit).
+// per-chat send queues and the turn lifecycle (dispatch → steering → settle,
+// and the crash sweep). No React, no IndexedDB — unit tests compile this
+// module with the project's tsc and run it under node:test (see npm run
+// test:unit).
 
 import type { Conversation, Message } from './offlineManagerSchema'
 
@@ -98,4 +100,126 @@ export function runHelpPassInfo(messages: Message[]): {
     if (message.runHelp) toolsChatId = message.runHelp.chatId
   }
   return { toolsChatId }
+}
+
+// --- turn lifecycle (design doc 2026-11-29 §6.2) -----------------------------
+// A turn = the user messages one pass dispatches + the whole AI answer. The
+// queue persists each stage so a crash never leaves "sent but unknown" text
+// looking like "queued, never sent" (and vice versa):
+//   pending  → queued, not on the wire yet
+//   syncing  → handed to the wire path, outcome not settled (persisted across
+//              restarts; the startup sweep closes such turns)
+//   synced   → delivered (or deliberately closed by the sweep)
+
+// At dispatch the pass's messages leave 'pending' for 'syncing': if the app
+// dies before the outcome settles, the startup sweep can tell them apart
+// from merely queued messages — and must not re-send them automatically.
+export function markSyncing(conversation: Conversation, ids: readonly string[]): Conversation {
+  const inFlight = new Set(ids)
+  return {
+    ...conversation,
+    messages: conversation.messages.map((message) =>
+      inFlight.has(message.id) && message.role === 'user'
+        ? { ...message, syncStatus: 'syncing' as const }
+        : message
+    )
+  }
+}
+
+// The abort-before-dispatch case: nothing reached the wire, so everything
+// that was marked 'syncing' goes back to 'pending' (the next pass resends).
+export function revertToPending(conversation: Conversation, ids: readonly string[]): Conversation {
+  const reverted = new Set(ids)
+  return {
+    ...conversation,
+    messages: conversation.messages.map((message) => {
+      if (!reverted.has(message.id) || message.role !== 'user') return message
+      const restored = { ...message, syncStatus: 'pending' as const }
+      delete restored.syncedAt
+      return restored
+    })
+  }
+}
+
+// Settles one turn's outcome in a single write (the caller holds the record
+// lock and works on a fresh read): the dispatched messages and the steering
+// blocks the turn consumed become 'synced'; steering blocks the turn ended
+// before delivering go back to 'pending' — the next pass sends them as a new
+// turn (for a tool-less turn the nearest boundary IS the turn's end). A reply
+// is appended only when the turn produced content.
+export function settleTurnOutcome(
+  conversation: Conversation,
+  input: {
+    sentIds: readonly string[]
+    consumedSteerIds: readonly string[]
+    unconsumedSteerIds: readonly string[]
+    reply: { id: string; content: string; now: number } | null
+    now: number
+  }
+): Conversation {
+  let next = markSentSynced(conversation, [...input.sentIds, ...input.consumedSteerIds], input.now)
+  if (input.unconsumedSteerIds.length > 0) {
+    next = revertToPending(next, input.unconsumedSteerIds)
+  }
+  if (input.reply) {
+    next = {
+      ...next,
+      messages: [
+        ...next.messages,
+        {
+          id: input.reply.id,
+          role: 'assistant' as const,
+          content: input.reply.content,
+          timestamp: input.reply.now
+        }
+      ],
+      isOffline: false,
+      updatedAt: input.reply.now
+    }
+  }
+  return next
+}
+
+// Turn steering (design doc 2026-11-29 §6.2): everything the user queued
+// before one tool-call boundary goes to the model as ONE correction block —
+// merged here so the wire carries exactly one insertion per boundary.
+export function mergeSteerContents(contents: readonly string[]): string {
+  return contents
+    .map((content) => content.trim())
+    .filter((content) => content.length > 0)
+    .join('\n\n')
+}
+
+// The crash sweep, run once at startup over every conversation. 'syncing'
+// messages were dispatched before the previous run died: their requests
+// consumed quota and no reply was persisted, so the app deliberately does
+// NOT re-send them — they become 'synced' (they stay visible in the
+// transcript) and one marker records the interrupted turn. Queued ('pending')
+// messages are untouched: they were never sent and remain queued by design.
+export function settleInterruptedTurn(
+  conversation: Conversation,
+  now: number
+): Conversation | null {
+  const interrupted = conversation.messages.filter((message) => message.syncStatus === 'syncing')
+  if (interrupted.length === 0) return null
+  const next = markSentSynced(
+    conversation,
+    interrupted.map((m) => m.id),
+    now
+  )
+  return {
+    ...next,
+    messages: [
+      ...next.messages,
+      {
+        id: `${now.toString()}-interrupted`,
+        role: 'assistant' as const,
+        content:
+          'Turn interrupted: the app restarted before the reply completed. ' +
+          'The message above was sent but no answer came back. Send it again to continue.',
+        timestamp: now
+      }
+    ],
+    updatedAt: now
+  }
 }

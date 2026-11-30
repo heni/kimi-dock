@@ -44,6 +44,7 @@ import { resolveRun, substitutePlaceholders, substitutePathPlaceholders } from '
 import { startProcess, stopProcess, stopAllProcesses } from './runner'
 import { createSseParser, classifyStreamEvent } from './chatStream'
 import { RunHelpDeps, StreamedRound, assembleToolCalls, runHelpLoop, LastRun } from './runHelp'
+import { BUDGET_PARAMS, resolveBudgets, sanitizeBudgets, coerceBudgets } from './budgets'
 
 // Google login: GIS only falls back to its OAuth popup flow when FedCM is
 // unavailable. Disabling the FedCm feature makes navigator.credentials.get
@@ -162,7 +163,6 @@ interface AppSettings {
   forceOfflineMode: boolean
   autoSaveConversations: boolean
   saveHistory: boolean
-  maxHistoryDays: number
   launchOnStartup: boolean
   minimizeToTray: boolean
   desktopNotifications: boolean
@@ -170,8 +170,10 @@ interface AppSettings {
   fontSize: 'small' | 'medium' | 'large'
   spellCheck: boolean
   hardwareAcceleration: boolean
-  cacheSize: number
   workspaceRoot: string
+  // L1 budget overrides (design doc 2026-11-29 §8): only keys the user set;
+  // validation (types, ranges, mutual constraints) lives in budgets.ts.
+  budgets: Record<string, number | boolean>
 }
 
 // Global window reference - MUST be global to prevent GC
@@ -201,7 +203,6 @@ const defaultSettings: AppSettings = {
   forceOfflineMode: false,
   autoSaveConversations: true,
   saveHistory: true,
-  maxHistoryDays: 30,
   launchOnStartup: false,
   minimizeToTray: true,
   desktopNotifications: true,
@@ -209,8 +210,8 @@ const defaultSettings: AppSettings = {
   fontSize: 'medium',
   spellCheck: true,
   hardwareAcceleration: true,
-  cacheSize: 0,
-  workspaceRoot: ''
+  workspaceRoot: '',
+  budgets: {}
 }
 
 // Migrate data from the upstream "kimi-desktop" userData dir (Linux: ~/.config/kimi-desktop)
@@ -321,17 +322,31 @@ function scheduleSaveWindowState() {
   }, 250)
 }
 
-// Settings management
+// Settings management. Dead settings are removed by migration, not inherited
+// (design doc 2026-11-29 A.4): a file still holding a removed key is cleaned
+// on load and rewritten without it.
+const REMOVED_SETTINGS_KEYS = ['maxHistoryDays', 'cacheSize'] as const
+
 function loadSettings(): AppSettings {
   try {
     const path = getSettingsPath()
     if (!fs.existsSync(path)) return defaultSettings
     const contents = fs.readFileSync(path, 'utf-8')
+    const parsed: unknown = JSON.parse(contents)
     // Tolerant merge (coerceSettings, not sanitizeSettings): keys outside
     // the schema (e.g. the removed offlineMode) never surface, valid fields
     // of a hand-edited file are kept, only invalid/missing ones fall back
     // to defaults.
-    return coerceSettings(JSON.parse(contents))
+    const settings = coerceSettings(parsed)
+    if (isRecord(parsed) && REMOVED_SETTINGS_KEYS.some((key) => key in parsed)) {
+      for (const key of REMOVED_SETTINGS_KEYS) delete parsed[key]
+      try {
+        fs.writeFileSync(path, JSON.stringify(settings, null, 2), 'utf-8')
+      } catch {
+        // The migration rewrites on the next save; loading must not fail.
+      }
+    }
+    return settings
   } catch {
     return defaultSettings
   }
@@ -375,13 +390,6 @@ function sanitizeSettings(input: unknown): AppSettings | null {
     settings[field] = value
   }
 
-  for (const field of ['maxHistoryDays', 'cacheSize'] as const) {
-    if (!(field in input)) continue
-    const value = input[field]
-    if (typeof value !== 'number' || !Number.isFinite(value)) return null
-    settings[field] = value
-  }
-
   if ('theme' in input) {
     if (input.theme !== 'system' && input.theme !== 'light' && input.theme !== 'dark') return null
     settings.theme = input.theme
@@ -395,6 +403,11 @@ function sanitizeSettings(input: unknown): AppSettings | null {
   if ('workspaceRoot' in input) {
     if (typeof input.workspaceRoot !== 'string') return null
     settings.workspaceRoot = input.workspaceRoot
+  }
+  if ('budgets' in input) {
+    const budgets = sanitizeBudgets(input.budgets)
+    if (budgets === null) return null
+    settings.budgets = budgets
   }
 
   return settings
@@ -414,12 +427,6 @@ function coerceSettings(input: unknown): AppSettings {
     if (typeof value === 'boolean') settings[field] = value
   }
 
-  for (const field of ['maxHistoryDays', 'cacheSize'] as const) {
-    if (!(field in input)) continue
-    const value = input[field]
-    if (typeof value === 'number' && Number.isFinite(value)) settings[field] = value
-  }
-
   if (input.theme === 'system' || input.theme === 'light' || input.theme === 'dark') {
     settings.theme = input.theme
   }
@@ -428,6 +435,13 @@ function coerceSettings(input: unknown): AppSettings {
   }
   if (typeof input.workspaceRoot === 'string') {
     settings.workspaceRoot = input.workspaceRoot
+  }
+  // Budget overrides: valid-typed keys are kept even if out of range (the
+  // resolver clamps them with a warning at use time); wrong-typed and unknown
+  // keys are dropped key-by-key so one bad line cannot discard the other
+  // overrides.
+  if (isRecord(input.budgets)) {
+    settings.budgets = coerceBudgets(input.budgets)
   }
 
   return settings
@@ -736,6 +750,18 @@ ipcMain.handle('save-settings', async (_, settings: unknown) => {
     console.log('[IPC] save-settings rejected: invalid payload')
     return { success: false, error: 'Invalid settings payload' }
   }
+  // Budget overrides are stored clamped: an out-of-range L2 value saves as
+  // its nearest legal value and the warning surfaces to the editor (design
+  // doc 2026-11-29 §5 — never a silent fallback).
+  const resolved = resolveBudgets(sanitized.budgets)
+  const clampedBudgets: Record<string, number | boolean> = {}
+  for (const key of Object.keys(sanitized.budgets)) {
+    clampedBudgets[key] = resolved.values[key]
+  }
+  sanitized.budgets = clampedBudgets
+  if (resolved.warnings.length > 0) {
+    console.warn('[Budgets]', resolved.warnings.join('; '))
+  }
   console.log('[IPC] save-settings called', sanitized)
   saveSettingsToFile(sanitized)
 
@@ -744,7 +770,18 @@ ipcMain.handle('save-settings', async (_, settings: unknown) => {
     mainWindow.webContents.session.setSpellCheckerEnabled(sanitized.spellCheck)
     mainWindow.webContents.send('settings-changed', sanitized)
   }
-  return { success: true }
+  return { success: true, warnings: resolved.warnings }
+})
+
+// The budget registry surface for the L2 editor (design doc §8): the
+// parameter table, the effective values (L0 defaults + L1 overrides) and
+// every clamp/fix applied while resolving — the editor shows them inline.
+ipcMain.handle('get-budgets', async () => {
+  const resolved = resolveBudgets(loadSettings().budgets)
+  if (resolved.warnings.length > 0) {
+    console.warn('[Budgets]', resolved.warnings.join('; '))
+  }
+  return { params: BUDGET_PARAMS, values: resolved.values, warnings: resolved.warnings }
 })
 
 // Clear data handlers
@@ -853,6 +890,12 @@ interface ActiveChatStream {
   controller: AbortController
   idleTimer: NodeJS.Timeout | null
   idleTimedOut: boolean
+  // Turn steering (design doc 2026-11-29 §6.2): correction blocks pushed by
+  // the renderer while this turn runs. Consumed at the agent loop's
+  // tool-call boundaries; leftover blocks die with the stream (the renderer
+  // re-queues them by the steerConsumed count in the done event).
+  steerBlocks: string[]
+  steerConsumedBlocks: number
 }
 
 const activeChatStreams = new Map<string, ActiveChatStream>()
@@ -872,7 +915,9 @@ async function runChatStream(
   const stream: ActiveChatStream = {
     controller: new AbortController(),
     idleTimer: null,
-    idleTimedOut: false
+    idleTimedOut: false,
+    steerBlocks: [],
+    steerConsumedBlocks: 0
   }
   activeChatStreams.set(requestId, stream)
 
@@ -1101,14 +1146,26 @@ async function runChatStream(
           }
         }
       }
-      await runHelpLoop(streamRound, deps, body.model as string, body.messages as unknown[])
+      await runHelpLoop(streamRound, deps, body.model as string, body.messages as unknown[], {
+        // Tool-call boundary: merge EVERY block pushed since the last
+        // boundary into one insertion (≤1 per boundary by construction) and
+        // count the renderer's blocks — the renderer settles delivery by
+        // that count.
+        takeSteering: () => {
+          if (stream.steerBlocks.length === 0) return null
+          const merged = stream.steerBlocks.join('\n\n')
+          stream.steerConsumedBlocks += stream.steerBlocks.length
+          stream.steerBlocks.length = 0
+          return merged
+        }
+      })
     } else {
       const round = await streamRound(body)
       if (round.toolCalls.length > 0) {
         console.warn('[API Stream] unexpected tool_calls delta (no tools sent)')
       }
     }
-    sendEvent({ type: 'done', aborted: false })
+    sendEvent({ type: 'done', aborted: false, steerConsumed: stream.steerConsumedBlocks })
   } catch (error) {
     if (stream.controller.signal.aborted) {
       if (stream.idleTimedOut) {
@@ -1117,7 +1174,14 @@ async function runChatStream(
           message: `The stream stalled (no data for ${STREAM_IDLE_TIMEOUT_MS / 1000} s)`
         })
       } else {
-        sendEvent({ type: 'done', aborted: true, dispatched: requestDispatched })
+        sendEvent({
+          type: 'done',
+          aborted: true,
+          dispatched: requestDispatched,
+          // Blocks inserted before the abort DID reach the model — the
+          // renderer settles them by this count like any other outcome.
+          steerConsumed: stream.steerConsumedBlocks
+        })
       }
     } else {
       console.error('[API Stream] Error:', error)
@@ -1205,6 +1269,34 @@ ipcMain.handle('kimi-api-stream-abort', async (_, payload: unknown) => {
     return { success: false, error: 'Invalid abort payload' }
   }
   activeChatStreams.get(payload.requestId)?.controller.abort()
+  return { success: true }
+})
+
+// Turn steering (design doc 2026-11-29 §6.2): the renderer merges the user
+// messages queued during a chat's turn into one block and pushes it here;
+// the agent loop inserts it at the next tool-call boundary. Blocks pushed
+// after the last boundary (or during a tool-less turn) are never consumed —
+// the done event's steerConsumed count tells the renderer which blocks the
+// model actually saw, and it re-queues the rest.
+ipcMain.handle('kimi-api-stream-steer', async (_, payload: unknown) => {
+  if (!isRecord(payload) || typeof payload.requestId !== 'string') {
+    return { success: false, error: 'Invalid steer payload' }
+  }
+  if (typeof payload.content !== 'string' || payload.content.trim().length === 0) {
+    return { success: false, error: 'Invalid steer payload' }
+  }
+  const stream = activeChatStreams.get(payload.requestId)
+  if (!stream) {
+    return { success: false, error: 'No such stream' }
+  }
+  // The same named cap as a user-typed message (design doc §8): an over-cap
+  // block is refused outright; the renderer keeps those messages queued and
+  // they ride the next turn.
+  const messageMaxChars = resolveBudgets(loadSettings().budgets).values['messageMaxChars'] as number
+  if (payload.content.length > messageMaxChars) {
+    return { success: false, error: `Steer block exceeds messageMaxChars (${messageMaxChars})` }
+  }
+  stream.steerBlocks.push(payload.content)
   return { success: true }
 })
 
