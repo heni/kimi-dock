@@ -247,18 +247,30 @@ export interface StreamedRound {
 
 export type StreamRoundFn = (body: Record<string, unknown>) => Promise<StreamedRound>
 
+// Turn steering (design doc 2026-11-29 §6.2): the renderer pushes merged
+// correction blocks while a turn runs; the loop consumes them at the
+// tool-call boundaries — the hook merges everything waiting into ONE
+// insertion, no matter how many blocks arrived since the last boundary
+// (at most one insertion per boundary).
+export interface AgentLoopHooks {
+  takeSteering?: () => string | null
+}
+
 const MAX_ITERATIONS = 6
 
 // The run-help agent loop over streamed rounds: a round with tool calls
 // appends the assistant message and the dispatched role:tool results and
-// continues; a content round ends the loop. Throws on API errors (the
-// round function propagates them) and on the iteration cap — the caller
-// surfaces both as an ordinary send failure.
+// continues; a content round ends the loop. Waiting corrections are
+// delivered between iterations — after the tool results, before the next
+// round — so the model continues the SAME turn with them. Throws on API
+// errors (the round function propagates them) and on the iteration cap —
+// the caller surfaces both as an ordinary send failure.
 export async function runHelpLoop(
   streamRound: StreamRoundFn,
   deps: RunHelpDeps,
   model: string,
-  messages: unknown[]
+  messages: unknown[],
+  hooks: AgentLoopHooks = {}
 ): Promise<string> {
   const convo: unknown[] = [...messages]
   for (let iteration = 0; iteration < MAX_ITERATIONS; iteration++) {
@@ -282,6 +294,11 @@ export async function runHelpLoop(
           tool_call_id: call.id,
           content: dispatchRunHelpTool(deps, call.name, call.arguments)
         })
+      }
+      // Tool-call boundary: deliver the waiting correction block, if any.
+      const steer = hooks.takeSteering?.() ?? null
+      if (steer !== null) {
+        convo.push({ role: 'user', content: steer })
       }
       continue
     }

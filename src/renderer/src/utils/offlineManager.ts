@@ -166,19 +166,6 @@ class OfflineManager {
     })
   }
 
-  async clearOldConversations(maxAgeDays: number): Promise<void> {
-    if (!this.db) await this.init()
-
-    const cutoff = Date.now() - maxAgeDays * 24 * 60 * 60 * 1000
-    const conversations = await this.getAllConversations()
-
-    const toDelete = conversations.filter((c) => c.updatedAt < cutoff)
-
-    for (const conv of toDelete) {
-      await this.deleteConversation(conv.id)
-    }
-  }
-
   async exportAll(): Promise<Conversation[]> {
     return this.getAllConversations()
   }

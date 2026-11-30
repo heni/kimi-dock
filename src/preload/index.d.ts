@@ -44,7 +44,23 @@ declare global {
 
       // Settings management
       getSettings: () => Promise<any>
-      saveSettings: (settings: any) => Promise<{ success: boolean; error?: string }>
+      saveSettings: (
+        settings: any
+      ) => Promise<{ success: boolean; error?: string; warnings?: string[] }>
+      // The budget registry: parameter table + effective values + clamp warnings.
+      getBudgets: () => Promise<{
+        params: Array<{
+          name: string
+          axis: 'disk' | 'context' | 'tasks'
+          kind: 'bool' | 'int' | 'ratio' | 'float'
+          def: number | boolean
+          min: number
+          max: number
+          unit: string
+        }>
+        values: Record<string, number | boolean>
+        warnings: string[]
+      }>
       // Fired by main after every successful save-settings (any origin:
       // Settings modal, title bar toggle, e2e)
       onSettingsChanged: (callback: (settings: any) => void) => () => void
@@ -68,11 +84,23 @@ declare global {
         runHelp?: { chatId: string; buffers?: Record<string, string> }
       }) => Promise<{ success: boolean; error?: string; code?: string }>
       kimiApiStreamAbort: (requestId: string) => Promise<{ success: boolean; error?: string }>
+      // Turn steering: one merged block of queued user messages, delivered at
+      // the next tool-call boundary of this chat's agent loop.
+      kimiApiStreamSteer: (
+        requestId: string,
+        content: string
+      ) => Promise<{ success: boolean; error?: string }>
       onKimiApiStreamEvent: (
         callback: (
           event:
             | { requestId: string; type: 'delta'; content: string }
-            | { requestId: string; type: 'done'; aborted: boolean; dispatched?: boolean }
+            | {
+                requestId: string
+                type: 'done'
+                aborted: boolean
+                dispatched?: boolean
+                steerConsumed?: number
+              }
             | { requestId: string; type: 'error'; message: string }
         ) => void
       ) => () => void

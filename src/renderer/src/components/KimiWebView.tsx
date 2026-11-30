@@ -3,10 +3,13 @@ import { Conversation, offlineManager } from '../utils/offlineManager'
 import ChatMarkdown from './ChatMarkdown'
 import {
   appendUserMessage,
-  applyAssistantReply,
-  markSentSynced,
+  markSyncing,
+  mergeSteerContents,
   pendingUserMessages,
+  revertToPending,
   runHelpPassInfo,
+  settleInterruptedTurn,
+  settleTurnOutcome,
   toApiMessages
 } from '../utils/chatFlow'
 import RUN_JSON_SKILL from '../../../../resources/skills/run-json/SKILL.md?raw'
@@ -74,30 +77,42 @@ export default function KimiWebView({
   const [retryCount, setRetryCount] = useState(0)
   const [activeConversation, setActiveConversation] = useState<Conversation | null>(null)
   const [inputValue, setInputValue] = useState('')
-  const [isGenerating, setIsGenerating] = useState(false)
-  // The conversation the serial queue is currently working on — the typing
-  // indicator and send errors render only when it matches the viewed chat.
-  const [queueConvId, setQueueConvId] = useState<string | null>(null)
+  // Per-chat queues (design doc 2026-11-29 §6.2): each conversation's turn
+  // runs independently — chat A's reply never blocks chat B. activePasses
+  // is the render mirror of processingRef; the typing indicator and send
+  // errors render only for the chat they belong to.
+  const processingRef = useRef<Set<string>>(new Set())
+  const [activePasses, setActivePasses] = useState<Set<string>>(new Set())
   const [sendError, setSendError] = useState<{ convId: string | null; message: string } | null>(
     null
   )
-  // Streaming reply: the provisional bubble's text mirrors the active
-  // stream's accumulation. streamRef carries the request identity and the
-  // accumulated text (events arrive outside React's render cycle);
-  // streamingText is its render mirror, cleared when the reply persists.
-  const [streamingText, setStreamingText] = useState('')
-  const streamRef = useRef<{ requestId: string; text: string } | null>(null)
-  // True from a stream's successful start until its outcome settles: the
-  // send button shows ■ stop only while there is a live stream to abort —
-  // the pass's prepare phase (queued, nothing to abort yet) shows ⏳ instead.
-  const [streamActive, setStreamActive] = useState(false)
+  // The per-chat stream runtime: the provisional bubble's text mirrors the
+  // viewed chat's record here; streamVersion bumps on every stream event so
+  // the render path re-reads the refs (deltas arrive outside React's render
+  // cycle). A record lives from its stream's successful start until the
+  // turn's outcome settles — one record per pass iteration.
+  const streamsRef = useRef<Map<string, { requestId: string; text: string; started: boolean }>>(
+    new Map()
+  )
+  const [streamVersion, setStreamVersion] = useState(0)
+  // requestId → conversationId, for routing stream events to their chat.
+  const requestConvRef = useRef<Map<string, string>>(new Map())
+  // Turn steering bookkeeping, per chat and in push order: which message ids
+  // each pushed block carried. The outcome's steerConsumed count says how
+  // many blocks the model saw; the rest are re-queued.
+  const steeredBlocksRef = useRef<Map<string, string[][]>>(new Map())
   // One waiter per in-flight stream: the queue parks on the promise until
   // the done/error event for its requestId arrives.
   const streamWaitersRef = useRef<
     Map<
       string,
       {
-        resolve: (outcome: { aborted: boolean; dispatched: boolean; text: string }) => void
+        resolve: (outcome: {
+          aborted: boolean
+          dispatched: boolean
+          text: string
+          steerConsumed: number
+        }) => void
         reject: (error: Error) => void
       }
     >
@@ -140,9 +155,8 @@ export default function KimiWebView({
   // The queue reads the stored record on every pass; this mirror only answers
   // "is the queue's conversation still the one on screen".
   const conversationRef = useRef<Conversation | null>(null)
-  const processingRef = useRef(false)
-  // Flush calls dropped by the processingRef guard, by conversation id: the
-  // draining pass hands the queue to the next one recorded here.
+  // Flush calls that arrived while this chat's pass was running: the draining
+  // pass hands the queue to each recorded id in turn.
   const pendingConvIdsRef = useRef<Set<string>>(new Set())
   // A repeated submit during the append window would queue the same text
   // twice: the input is cleared only after the record write lands.
@@ -170,6 +184,29 @@ export default function KimiWebView({
   useEffect(() => {
     conversationRef.current = activeConversation
   }, [activeConversation])
+
+  // Crash sweep (design doc 2026-11-29 §6.2): close the turns that were in
+  // flight when the previous run died. 'syncing' messages were dispatched —
+  // their requests consumed quota, no reply was persisted — so the sweep
+  // marks them delivered (never re-sends them automatically) and appends one
+  // interruption marker; queued ('pending') messages stay queued. Runs once
+  // at mount: this view is keep-mounted, so mount is exactly app startup.
+  useEffect(() => {
+    void (async () => {
+      try {
+        const all = await offlineManager.getAllConversations()
+        for (const conv of all) {
+          if (!conv.messages.some((m) => m.syncStatus === 'syncing')) continue
+          const settled = settleInterruptedTurn(conv, Date.now())
+          if (!settled) continue
+          await offlineManager.saveConversation(settled)
+          if (conversationRef.current?.id === conv.id) setActiveConversation(settled)
+        }
+      } catch (error) {
+        console.error('Failed to settle interrupted turns:', error)
+      }
+    })()
+  }, [])
 
   // ✨ Ask AI: append the trigger and send it through the ordinary queue.
   // The trigger carries the runHelp marker, which enables the tool loop
@@ -308,17 +345,18 @@ export default function KimiWebView({
     if (settingsReady && !showOfflineView) setWebviewMounted(true)
   }, [settingsReady, showOfflineView])
 
-  // Route stream events to the active request: content deltas accumulate
-  // into the provisional bubble; done/error settle the queue's parked
-  // promise. The serial queue means at most one stream is active; events
-  // for a stale requestId (an already-settled stream's tail) are dropped.
+  // Route stream events to their chat: content deltas accumulate into the
+  // per-chat provisional bubble; done/error settle the queue's parked
+  // promise. Events for a stale requestId (an already-settled stream's tail)
+  // find no record and are dropped.
   useEffect(() => {
     const unsubscribe = window.api?.onKimiApiStreamEvent?.((event) => {
-      const active = streamRef.current
-      if (!active || event.requestId !== active.requestId) return
+      const convId = requestConvRef.current.get(event.requestId)
+      const record = convId !== undefined ? streamsRef.current.get(convId) : undefined
+      if (!record) return
       if (event.type === 'delta') {
-        active.text += event.content
-        setStreamingText(active.text)
+        record.text += event.content
+        setStreamVersion((v) => v + 1)
         return
       }
       const waiter = streamWaitersRef.current.get(event.requestId)
@@ -327,7 +365,8 @@ export default function KimiWebView({
         waiter?.resolve({
           aborted: event.aborted,
           dispatched: event.dispatched ?? true,
-          text: active.text
+          text: record.text,
+          steerConsumed: event.steerConsumed ?? 0
         })
       } else {
         waiter?.reject(new Error(event.message))
@@ -344,159 +383,343 @@ export default function KimiWebView({
   // and only the completed text persists (one write, same as before).
   // Failures leave messages 'pending': the next send or the network coming
   // back retries them.
-  const processQueue = useCallback(async (conversationId: string): Promise<void> => {
-    if (processingRef.current) {
-      pendingConvIdsRef.current.add(conversationId)
-      return
-    }
-    processingRef.current = true
-    setIsGenerating(true)
-    setQueueConvId(conversationId)
-    let failed = false
-    try {
-      for (;;) {
-        const current = await offlineManager.getConversation(conversationId)
-        if (!current) break
-        const pending = pendingUserMessages(current)
-        if (pending.length === 0) break
-
-        const status = await window.api?.oauthStatus?.()
-        const model = status?.selectedModel || status?.models?.[0]?.id
-        if (!model) {
-          setSendError({
-            convId: conversationId,
-            message: 'No model available. Please log in again.'
-          })
-          failed = true
-          break
-        }
-
-        const apiMessages = toApiMessages(current.messages)
-        // AI run-help: a conversation holding a trigger gets the tool loop
-        // AND the skill on every request — follow-ups keep tool access and
-        // the freshness rules (the API is stateless; the marker carries the
-        // tools' chat directory).
-        const { toolsChatId } = runHelpPassInfo(current.messages)
-        const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
-        streamRef.current = { requestId, text: '' }
-        setStreamingText('')
-        // Park before starting: the done/error event settles this promise.
-        const outcomePromise = new Promise<{
-          aborted: boolean
-          dispatched: boolean
-          text: string
-        }>((resolve, reject) => {
-          streamWaitersRef.current.set(requestId, { resolve, reject })
-        })
-        // 3.9.4: a missing chat dir is accepted (the tools bootstrap it on
-        // the first write), so there is no degrade-to-plain retry here —
-        // a start failure surfaces as the request error. The buffers push
-        // makes the tools read the live editor drafts of this chat, not
-        // the stale disk — a fresh snapshot per pass.
-        let startResult: { success: boolean; error?: string; code?: string } | undefined
-        try {
-          startResult = await window.api?.kimiApiStreamStart?.({
-            requestId,
-            body: {
-              model,
-              messages: [
-                ...(toolsChatId ? [{ role: 'system', content: RUN_HELP_SKILL }] : []),
-                ...(runSkillArmedRef.current ? [{ role: 'system', content: RUN_JSON_SKILL }] : []),
-                ...apiMessages
-              ]
-            },
-            ...(toolsChatId
-              ? { runHelp: { chatId: toolsChatId, buffers: collectRunHelpBuffers(toolsChatId) } }
-              : {})
-          })
-        } catch (error) {
-          // A start that throws must not orphan the parked waiter.
-          streamWaitersRef.current.delete(requestId)
-          throw error
-        }
-        if (!startResult?.success) {
-          streamWaitersRef.current.delete(requestId)
-          streamRef.current = null
-          setStreamingText('')
-          setSendError({
-            convId: conversationId,
-            message: startResult?.error || 'Failed to start the request'
-          })
-          failed = true
-          break
-        }
-        setStreamActive(true)
-
-        const outcome = await outcomePromise
-
-        // Stopped before the request went out (main was still preparing it):
-        // nothing was delivered, so nothing is marked — the messages stay
-        // queued for the next send, and there is no reply to persist.
-        if (outcome.aborted && !outcome.dispatched) break
-
-        // An empty completed reply is not a reply (abort is handled below).
-        if (!outcome.aborted && outcome.text.length === 0) {
-          setSendError({ convId: conversationId, message: 'Unexpected API response' })
-          failed = true
-          break
-        }
-
-        const sentIds = pending.map((m) => m.id)
-        const next = await withRecordLock(async () => {
+  // Push the messages queued during this chat's running turn as ONE steering
+  // block (design doc 2026-11-29 §6.2). Ordering matters on both sides of the
+  // wire: nothing is marked before the invoke succeeds (a crash in that
+  // window must leave the messages queued, not looking dispatched), and the
+  // mark happens under the record lock with a liveness re-check — the pass
+  // clears its stream state in one synchronous stretch, so a record that is
+  // still there inside the lock means the turn has not settled and the
+  // block WILL be accounted by the outcome's steerConsumed count. One push
+  // per chat at a time: a second send during an in-flight push stays queued
+  // and rides the pass loop as the next turn (or the next push).
+  const steerPushInflightRef = useRef<Set<string>>(new Set())
+  const pushSteering = useCallback(
+    async (conversationId: string): Promise<void> => {
+      const record = streamsRef.current.get(conversationId)
+      if (!record || !record.started) {
+        // The pass is still preparing its stream (or just settled it): the
+        // messages flush after it as the next turn.
+        pendingConvIdsRef.current.add(conversationId)
+        return
+      }
+      if (steerPushInflightRef.current.has(conversationId)) return
+      steerPushInflightRef.current.add(conversationId)
+      try {
+        const collected = await withRecordLock(async () => {
           const fresh = await offlineManager.getConversation(conversationId)
           if (!fresh) return null
-          // A user-stopped stream keeps whatever text had arrived (real
-          // model output); stopped before the first delta, there is no
-          // reply to append — the sent messages are still delivered.
-          const updated =
-            outcome.aborted && outcome.text.length === 0
-              ? markSentSynced(fresh, sentIds, Date.now())
-              : applyAssistantReply(fresh, sentIds, {
-                  id: (Date.now() + 1).toString(),
-                  content: outcome.text,
-                  now: Date.now()
-                })
-          await offlineManager.saveConversation(updated)
-          return updated
+          const steerable = pendingUserMessages(fresh)
+          if (steerable.length === 0) return null
+          const content = mergeSteerContents(steerable.map((m) => m.content))
+          if (content.length === 0) return null
+          return { content, ids: steerable.map((m) => m.id) }
         })
-        if (!next) break
-        setSendError((prev) => (prev && prev.convId === conversationId ? null : prev))
-        if (conversationRef.current?.id === conversationId) {
-          setActiveConversation(next)
+        if (!collected) return
+
+        let result: { success: boolean; error?: string } | undefined
+        try {
+          result = await window.api?.kimiApiStreamSteer?.(record.requestId, collected.content)
+        } catch {
+          result = undefined
         }
-        // Cleared only after the persist above: same microtask → React
-        // batches, so the provisional bubble swaps to the persisted reply
-        // with no typing-indicator flash in between.
-        streamRef.current = null
-        setStreamingText('')
-        setStreamActive(false)
+        if (!result?.success) {
+          // Refused (over the cap) or the stream settled before the invoke
+          // landed: the messages were never marked — they ride the next
+          // turn. If the pass already ended (the invoke outlived the turn),
+          // hand the queue back to this chat so they resend promptly; while
+          // the pass still runs its own loop picks them up as the next turn,
+          // and a retrigger here would only bounce off the processing guard
+          // into re-pushing the same block — an over-cap refusal would be
+          // refused again for the rest of the turn.
+          if (!processingRef.current.has(conversationId)) {
+            void processQueue(conversationId)
+          }
+          return
+        }
+
+        await withRecordLock(async () => {
+          // Liveness, re-checked under the lock: the pass settles the turn
+          // and clears its stream state in one synchronous stretch, so a
+          // vanished record here means the outcome already settled without
+          // this block — leave the messages queued for the next turn.
+          if (streamsRef.current.get(conversationId)?.requestId !== record.requestId) return
+          const fresh = await offlineManager.getConversation(conversationId)
+          if (!fresh) return
+          await offlineManager.saveConversation(markSyncing(fresh, collected.ids))
+          const blocks = steeredBlocksRef.current.get(conversationId) ?? []
+          blocks.push(collected.ids)
+          steeredBlocksRef.current.set(conversationId, blocks)
+        })
+      } finally {
+        steerPushInflightRef.current.delete(conversationId)
       }
-    } catch (error) {
-      setSendError({ convId: conversationId, message: (error as Error).message })
-      failed = true
-    } finally {
-      processingRef.current = false
-      setIsGenerating(false)
-      setQueueConvId(null)
-      // Safety net for the error/break paths: a settled stream never leaks
-      // into the next pass (the normal path clears these at the pass's end).
-      streamRef.current = null
-      setStreamingText('')
-      setStreamActive(false)
-      // Flushes dropped by the guard above wait in the set; hand the queue
-      // to the next one — its own finally continues the chain. A failed
-      // pass deletes only its own id: a persistent failure must not
-      // retry-storm, but other conversations' flushes still run.
-      if (failed) {
-        pendingConvIdsRef.current.delete(conversationId)
+    },
+    [withRecordLock]
+  )
+
+  // Per-chat send queue (design doc 2026-11-29 §6.2: chats never block each
+  // other). Each pass reads the stored record fresh, sends the full history
+  // (each message exactly once) and settles the turn in one write: the
+  // dispatched messages and the consumed steering blocks become 'synced',
+  // unconsumed steering goes back to 'queued' and is sent as the next turn —
+  // for a tool-less turn the nearest boundary IS the turn's end. The reply
+  // streams: deltas grow a provisional bubble, and only the completed text
+  // persists. Failures re-queue everything that was dispatched.
+  const processQueue = useCallback(
+    async (conversationId: string): Promise<void> => {
+      if (processingRef.current.has(conversationId)) {
+        // This chat's turn is already running: a new message steers it.
+        void pushSteering(conversationId)
+        return
       }
-      const nextId = pendingConvIdsRef.current.values().next().value
-      if (nextId !== undefined) {
-        pendingConvIdsRef.current.delete(nextId)
-        void processQueue(nextId)
+      processingRef.current.add(conversationId)
+      setActivePasses(new Set(processingRef.current))
+      let failed = false
+      try {
+        for (;;) {
+          const current = await offlineManager.getConversation(conversationId)
+          if (!current) break
+          const pending = pendingUserMessages(current)
+          if (pending.length === 0) break
+
+          const status = await window.api?.oauthStatus?.()
+          const model = status?.selectedModel || status?.models?.[0]?.id
+          if (!model) {
+            setSendError({
+              convId: conversationId,
+              message: 'No model available. Please log in again.'
+            })
+            failed = true
+            break
+          }
+
+          const apiMessages = toApiMessages(current.messages)
+          // AI run-help: a conversation holding a trigger gets the tool loop
+          // AND the skill on every request — follow-ups keep tool access and
+          // the freshness rules (the API is stateless; the marker carries the
+          // tools' chat directory).
+          const { toolsChatId } = runHelpPassInfo(current.messages)
+          const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
+          const record = { requestId, text: '', started: false }
+          streamsRef.current.set(conversationId, record)
+          requestConvRef.current.set(requestId, conversationId)
+          // Park before starting: the done/error event settles this promise.
+          const outcomePromise = new Promise<{
+            aborted: boolean
+            dispatched: boolean
+            text: string
+            steerConsumed: number
+          }>((resolve, reject) => {
+            streamWaitersRef.current.set(requestId, { resolve, reject })
+          })
+          // 3.9.4: a missing chat dir is accepted (the tools bootstrap it on
+          // the first write), so there is no degrade-to-plain retry here —
+          // a start failure surfaces as the request error. The buffers push
+          // makes the tools read the live editor drafts of this chat, not
+          // the stale disk — a fresh snapshot per pass.
+          let startResult: { success: boolean; error?: string; code?: string } | undefined
+          try {
+            startResult = await window.api?.kimiApiStreamStart?.({
+              requestId,
+              body: {
+                model,
+                messages: [
+                  ...(toolsChatId ? [{ role: 'system', content: RUN_HELP_SKILL }] : []),
+                  ...(runSkillArmedRef.current
+                    ? [{ role: 'system', content: RUN_JSON_SKILL }]
+                    : []),
+                  ...apiMessages
+                ]
+              },
+              ...(toolsChatId
+                ? { runHelp: { chatId: toolsChatId, buffers: collectRunHelpBuffers(toolsChatId) } }
+                : {})
+            })
+          } catch (error) {
+            // A start that throws must not orphan the parked waiter.
+            streamWaitersRef.current.delete(requestId)
+            requestConvRef.current.delete(requestId)
+            streamsRef.current.delete(conversationId)
+            throw error
+          }
+          if (!startResult?.success) {
+            streamWaitersRef.current.delete(requestId)
+            requestConvRef.current.delete(requestId)
+            streamsRef.current.delete(conversationId)
+            setSendError({
+              convId: conversationId,
+              message: startResult?.error || 'Failed to start the request'
+            })
+            failed = true
+            break
+          }
+          record.started = true
+          setStreamVersion((v) => v + 1)
+
+          const sentIds = pending.map((m) => m.id)
+          // The messages are on the wire path now: persist 'syncing' so a
+          // crash mid-turn is distinguishable from merely queued (the
+          // startup sweep closes such turns, §6.2).
+          await withRecordLock(async () => {
+            const fresh = await offlineManager.getConversation(conversationId)
+            if (!fresh) return
+            await offlineManager.saveConversation(markSyncing(fresh, sentIds))
+          })
+
+          // End-of-turn ref cleanup, run INSIDE every settle/revert lock fn
+          // (never in the synchronous stretch after it): pushSteering's
+          // liveness re-check pairs with these deletions through the lock
+          // chain's FIFO order — a steering push whose mark lands after the
+          // settle lock has already observed a dead record and stays queued,
+          // so no block can be registered after the turn accounted its
+          // blocks. Idempotent: the finally below re-clears as a safety net.
+          const clearTurnRefs = (): void => {
+            streamsRef.current.delete(conversationId)
+            steeredBlocksRef.current.delete(conversationId)
+            requestConvRef.current.delete(requestId)
+          }
+
+          let outcome: {
+            aborted: boolean
+            dispatched: boolean
+            text: string
+            steerConsumed: number
+          }
+          try {
+            outcome = await outcomePromise
+          } catch (error) {
+            // The request failed: nothing was delivered — sent messages and
+            // pushed steering blocks return to 'pending' (the next send
+            // retries them), same as a failed pass always did.
+            await withRecordLock(async () => {
+              const fresh = await offlineManager.getConversation(conversationId)
+              if (fresh) {
+                const blocks = steeredBlocksRef.current.get(conversationId) ?? []
+                await offlineManager.saveConversation(
+                  revertToPending(fresh, [...sentIds, ...blocks.flat()])
+                )
+              }
+              clearTurnRefs()
+            })
+            throw error
+          }
+
+          // Stopped before the request went out (main was still preparing
+          // it): nothing was delivered — everything goes back to 'pending',
+          // and there is no reply to persist.
+          if (outcome.aborted && !outcome.dispatched) {
+            await withRecordLock(async () => {
+              const fresh = await offlineManager.getConversation(conversationId)
+              if (fresh) {
+                const blocks = steeredBlocksRef.current.get(conversationId) ?? []
+                await offlineManager.saveConversation(
+                  revertToPending(fresh, [...sentIds, ...blocks.flat()])
+                )
+              }
+              clearTurnRefs()
+            })
+            break
+          }
+
+          // An empty completed reply is not a reply: the sent messages
+          // re-queue (the failure notice says they retry); steering blocks
+          // the turn consumed stay delivered — the model did see them.
+          if (!outcome.aborted && outcome.text.length === 0) {
+            await withRecordLock(async () => {
+              const blocks = steeredBlocksRef.current.get(conversationId) ?? []
+              const consumedIds = blocks.slice(0, outcome.steerConsumed).flat()
+              const unconsumedIds = blocks.slice(outcome.steerConsumed).flat()
+              const fresh = await offlineManager.getConversation(conversationId)
+              if (fresh) {
+                await offlineManager.saveConversation(
+                  settleTurnOutcome(fresh, {
+                    sentIds: [],
+                    consumedSteerIds: consumedIds,
+                    unconsumedSteerIds: [...sentIds, ...unconsumedIds],
+                    reply: null,
+                    now: Date.now()
+                  })
+                )
+              }
+              clearTurnRefs()
+            })
+            setSendError({ convId: conversationId, message: 'Unexpected API response' })
+            failed = true
+            break
+          }
+
+          const next = await withRecordLock(async () => {
+            // The steering blocks are read HERE, inside the lock — the same
+            // FIFO order that governs pushSteering's registration, so the
+            // accounting cannot miss (or double-count) a registered block.
+            const blocks = steeredBlocksRef.current.get(conversationId) ?? []
+            const consumedIds = blocks.slice(0, outcome.steerConsumed).flat()
+            const unconsumedIds = blocks.slice(outcome.steerConsumed).flat()
+            const fresh = await offlineManager.getConversation(conversationId)
+            if (!fresh) return null
+            // A user-stopped stream keeps whatever text had arrived (real
+            // model output); stopped before the first delta, there is no
+            // reply to append — the sent messages are still delivered.
+            const updated = settleTurnOutcome(fresh, {
+              sentIds,
+              consumedSteerIds: consumedIds,
+              unconsumedSteerIds: unconsumedIds,
+              reply:
+                outcome.aborted && outcome.text.length === 0
+                  ? null
+                  : {
+                      id: (Date.now() + 1).toString(),
+                      content: outcome.text,
+                      now: Date.now()
+                    },
+              now: Date.now()
+            })
+            await offlineManager.saveConversation(updated)
+            clearTurnRefs()
+            return updated
+          })
+          if (!next) break
+          setSendError((prev) => (prev && prev.convId === conversationId ? null : prev))
+          if (conversationRef.current?.id === conversationId) {
+            setActiveConversation(next)
+          }
+          // The provisional bubble swaps to the persisted reply with no
+          // typing-indicator flash in between (same microtask → React
+          // batches); the stream records were cleared inside the settle.
+          setStreamVersion((v) => v + 1)
+        }
+      } catch (error) {
+        setSendError({ convId: conversationId, message: (error as Error).message })
+        failed = true
+      } finally {
+        processingRef.current.delete(conversationId)
+        setActivePasses(new Set(processingRef.current))
+        // Safety net for the error/break paths: this chat's settled stream
+        // never leaks into its next pass (the normal path clears these at
+        // the turn's end).
+        streamsRef.current.delete(conversationId)
+        steeredBlocksRef.current.delete(conversationId)
+        for (const [requestId, convId] of requestConvRef.current) {
+          if (convId === conversationId) requestConvRef.current.delete(requestId)
+        }
+        setStreamVersion((v) => v + 1)
+        // Flushes that arrived while this pass ran wait in the set; hand the
+        // queue to the next one — its own finally continues the chain. A
+        // failed pass deletes only its own id: a persistent failure must not
+        // retry-storm, but other conversations' flushes still run.
+        if (failed) {
+          pendingConvIdsRef.current.delete(conversationId)
+        }
+        const nextId = pendingConvIdsRef.current.values().next().value
+        if (nextId !== undefined) {
+          pendingConvIdsRef.current.delete(nextId)
+          void processQueue(nextId)
+        }
       }
-    }
-  }, [])
+    },
+    [pushSteering, withRecordLock]
+  )
 
   // Flush queued messages when the network (or the viewed conversation)
   // makes delivery possible again.
@@ -510,14 +733,17 @@ export default function KimiWebView({
     }
   }, [connectionStatus, activeConversation, processQueue])
 
-  // The send button turns into stop while this chat's reply generates; the
-  // partial text already streamed is kept (see the queue's abort handling).
+  // The send button turns into stop while THIS chat's reply generates (a
+  // reply in another chat never offers to abort); the partial text already
+  // streamed is kept (see the queue's abort handling).
   const handleStopGenerating = (): void => {
-    const active = streamRef.current
-    if (!active) return
+    const convId = activeConversation?.id
+    if (!convId) return
+    const record = streamsRef.current.get(convId)
+    if (!record) return
     // Best-effort: the stream settles via its own events even if the
     // invoke itself fails, so a rejection here is safe to swallow.
-    void window.api?.kimiApiStreamAbort?.(active.requestId)?.catch(() => {})
+    void window.api?.kimiApiStreamAbort?.(record.requestId)?.catch(() => {})
   }
 
   // Handle webview load events, keyed on the element itself: whenever a
@@ -702,11 +928,16 @@ export default function KimiWebView({
   // Queue activity is keyed by conversation: a reply generating for another
   // chat must not show a typing indicator or an error under this one's
   // messages.
-  const queueBusyHere =
-    isGenerating && queueConvId !== null && queueConvId === activeConversation?.id
+  const queueBusyHere = activeConversation ? activePasses.has(activeConversation.id) : false
+  // The provisional bubble mirrors the viewed chat's live stream (if any);
+  // streamVersion is read here so every stream event re-renders this.
+  const viewedStream = activeConversation
+    ? streamsRef.current.get(activeConversation.id)
+    : undefined
+  const streamingText = viewedStream?.text ?? ''
   // The stop affordance is per-conversation like the bubble: viewing chat B
   // while chat A's reply streams must not offer to abort A's stream.
-  const streamLiveHere = streamActive && queueBusyHere
+  const streamLiveHere = queueBusyHere && viewedStream?.started === true
   const visibleSendError =
     sendError && (sendError.convId === null || sendError.convId === activeConversation?.id)
       ? sendError
@@ -727,7 +958,8 @@ export default function KimiWebView({
 
   // Bring new content into view: always for the user's own just-sent
   // message, otherwise only while stuck to the bottom. List growth comes
-  // from appends and from the streaming bubble's growing text.
+  // from appends and from the streaming bubble's growing text (streamVersion
+  // covers both the text and the record's creation/removal).
   useLayoutEffect(() => {
     const el = messagesRef.current
     if (!el) return
@@ -736,7 +968,7 @@ export default function KimiWebView({
     if (stickToBottomRef.current || (isNewLastMessage && lastMessageRole === 'user')) {
       el.scrollTop = el.scrollHeight
     }
-  }, [viewedConvId, showOfflineView, lastMessageId, lastMessageRole, queueBusyHere, streamingText])
+  }, [viewedConvId, showOfflineView, lastMessageId, lastMessageRole, queueBusyHere, streamVersion])
 
   const handleMessagesScroll = (): void => {
     const el = messagesRef.current

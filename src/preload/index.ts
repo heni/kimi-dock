@@ -54,6 +54,9 @@ contextBridge.exposeInMainWorld('api', {
   getSettings: (): Promise<unknown> => ipcRenderer.invoke('get-settings'),
   saveSettings: (settings: unknown): Promise<unknown> =>
     ipcRenderer.invoke('save-settings', settings),
+  // The budget registry (design doc 2026-11-29 §8): parameter table +
+  // effective values + clamp warnings for the L2 editor.
+  getBudgets: (): Promise<unknown> => ipcRenderer.invoke('get-budgets'),
   onSettingsChanged: (callback: (settings: unknown) => void): (() => void) => {
     const listener: (event: IpcRendererEvent, settings: unknown) => void = (_, settings) =>
       callback(settings)
@@ -81,11 +84,25 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('kimi-api-stream-start', payload),
   kimiApiStreamAbort: (requestId: string): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke('kimi-api-stream-abort', { requestId }),
+  // Turn steering (design doc 2026-11-29 §6.2): user messages queued while
+  // this chat's turn runs are merged into one block and delivered to the
+  // model at the next tool-call boundary of the agent loop.
+  kimiApiStreamSteer: (
+    requestId: string,
+    content: string
+  ): Promise<{ success: boolean; error?: string }> =>
+    ipcRenderer.invoke('kimi-api-stream-steer', { requestId, content }),
   onKimiApiStreamEvent: (
     callback: (
       event:
         | { requestId: string; type: 'delta'; content: string }
-        | { requestId: string; type: 'done'; aborted: boolean; dispatched?: boolean }
+        | {
+            requestId: string
+            type: 'done'
+            aborted: boolean
+            dispatched?: boolean
+            steerConsumed?: number
+          }
         | { requestId: string; type: 'error'; message: string }
     ) => void
   ): (() => void) => {

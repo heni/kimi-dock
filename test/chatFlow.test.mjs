@@ -13,8 +13,13 @@ import {
   appendUserMessage,
   applyAssistantReply,
   markSentSynced,
+  markSyncing,
+  mergeSteerContents,
   pendingUserMessages,
+  revertToPending,
   runHelpPassInfo,
+  settleInterruptedTurn,
+  settleTurnOutcome,
   toApiMessages
 } from '../.tmp/unit-build/renderer/src/utils/chatFlow.js'
 
@@ -185,4 +190,112 @@ test('runHelpPassInfo: the last marker wins when several triggers exist', () => 
     runHelp: { chatId: 'chat-9' }
   })
   assert.equal(runHelpPassInfo(conv.messages).toolsChatId, 'chat-9')
+})
+
+// --- turn lifecycle: dispatch → steering → settle, and the crash sweep -----
+
+test('markSyncing moves exactly the dispatched messages pending → syncing', () => {
+  let conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'a', now: 200 })
+  conv = appendUserMessage(conv, { id: 'm2', content: 'b', now: 250 })
+  conv = markSyncing(conv, ['m1'])
+  assert.deepEqual(
+    conv.messages.map((m) => [m.id, m.syncStatus]),
+    [
+      ['m1', 'syncing'],
+      ['m2', 'pending']
+    ]
+  )
+  // Non-existent ids and assistant messages are untouched.
+  conv = applyAssistantReply(conv, ['m1'], { id: 'r1', content: 'A', now: 300 })
+  const after = markSyncing(conv, ['r1', 'nope'])
+  assert.equal(after.messages.find((m) => m.id === 'r1').syncStatus, undefined)
+})
+
+test('revertToPending returns aborted-before-dispatch messages to the queue', () => {
+  let conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'a', now: 200 })
+  conv = markSyncing(conv, ['m1'])
+  conv = revertToPending(conv, ['m1'])
+  const [m1] = conv.messages
+  assert.equal(m1.syncStatus, 'pending')
+  assert.equal('syncedAt' in m1, false)
+})
+
+test('settleTurnOutcome: sent + consumed steering synced, unconsumed back to pending', () => {
+  let conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'a', now: 200 })
+  conv = markSyncing(conv, ['m1'])
+  // Two steering blocks were pushed mid-turn; the turn consumed the first.
+  conv = appendUserMessage(conv, { id: 's1', content: 'actually X', now: 250 })
+  conv = appendUserMessage(conv, { id: 's2', content: 'and also Y', now: 260 })
+  conv = markSyncing(conv, ['s1', 's2'])
+
+  conv = settleTurnOutcome(conv, {
+    sentIds: ['m1'],
+    consumedSteerIds: ['s1'],
+    unconsumedSteerIds: ['s2'],
+    reply: { id: 'r1', content: 'A', now: 300 },
+    now: 300
+  })
+  assert.deepEqual(
+    conv.messages.map((m) => [m.id, m.syncStatus ?? 'synced']),
+    [
+      ['m1', 'synced'],
+      ['s1', 'synced'],
+      ['s2', 'pending'],
+      ['r1', 'synced']
+    ]
+  )
+  // The unconsumed steering message keeps its queue position and metadata.
+  const s2 = conv.messages.find((m) => m.id === 's2')
+  assert.equal(s2.queuedAt, 260)
+  assert.equal(conv.isOffline, false)
+  assert.equal(conv.updatedAt, 300)
+})
+
+test('settleTurnOutcome without a reply closes the turn without appending', () => {
+  let conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'a', now: 200 })
+  conv = markSyncing(conv, ['m1'])
+  conv = settleTurnOutcome(conv, {
+    sentIds: ['m1'],
+    consumedSteerIds: [],
+    unconsumedSteerIds: [],
+    reply: null,
+    now: 300
+  })
+  assert.equal(conv.messages.length, 1)
+  assert.equal(conv.messages[0].syncStatus, 'synced')
+})
+
+test('mergeSteerContents: trims, drops empties, joins with one blank line', () => {
+  assert.equal(mergeSteerContents(['  do X  ', '', '  ']), 'do X')
+  assert.equal(mergeSteerContents(['do X', 'and Y']), 'do X\n\nand Y')
+})
+
+test('settleInterruptedTurn closes a crashed turn: syncing → synced + one marker', () => {
+  let conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'a', now: 200 })
+  conv = markSyncing(conv, ['m1'])
+  // A message queued while the crashed turn ran was never sent.
+  conv = appendUserMessage(conv, { id: 'm2', content: 'b', now: 250 })
+
+  const settled = settleInterruptedTurn(conv, 3000)
+  assert.notEqual(settled, null)
+  assert.deepEqual(
+    settled.messages.map((m) => [m.id, m.syncStatus ?? 'synced']),
+    [
+      ['m1', 'synced'],
+      ['m2', 'pending'],
+      [`${3000}-interrupted`, 'synced']
+    ]
+  )
+  assert.match(settled.messages[2].content, /restarted/)
+  assert.equal(settled.messages[2].role, 'assistant')
+  assert.equal(settled.updatedAt, 3000)
+
+  // No syncing messages left → nothing to settle (idempotent, no marker spam).
+  assert.equal(settleInterruptedTurn(settled, 4000), null)
+})
+
+test('settleInterruptedTurn leaves a clean conversation untouched', () => {
+  let conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'a', now: 200 })
+  conv = applyAssistantReply(conv, ['m1'], { id: 'r1', content: 'A', now: 300 })
+  assert.equal(settleInterruptedTurn(conv, 4000), null)
 })
