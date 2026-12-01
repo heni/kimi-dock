@@ -208,7 +208,14 @@ Rules:
   design doc — reason: one word for four mechanisms hid the machine-write
   refusal defect until the design review round; the unassimilated calques
   «эвикция» and «тумбстоун» are likewise avoided (исключение из сборки,
-  маркер устаревания).
+  маркер устаревания). T1 (3.10.0–3.10.2) shipped the boundaries and
+  visibility slice: per-chat queues + steering (T1-1), six tools + interim
+  context gate (T1-2), and the disk watchdog + process registry + axis
+  counters + service log (T1-3, 3.10.2 — modules `diskWatchdog.ts`,
+  `procRegistry.ts`, `logSink.ts`; the generic service-layer rotation
+  `rotateServiceLayer` lives in the watchdog, the `.out/` write shape in
+  `outOffload.ts`). The T2 slice is assembly eviction, transcript
+  compression and stale markers.
 - **Run console** (_run panel_, _tier-1 run_) — the panel docked under the
   editor that runs the current file via `/bin/bash -c` with cwd = chat
   directory, streaming output, no stdin. Command resolution, later wins:
