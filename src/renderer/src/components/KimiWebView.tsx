@@ -1274,7 +1274,10 @@ export default function KimiWebView({
           })
           return false
         }
-        if (updated !== null && auto) autoCompactFiredRef.current.add(convId)
+        // Any successful compact counts against the once-per-crossing
+        // budget — a manual compact (or the delete-to-undo right after)
+        // must not re-arm the auto effect while the ratio stays ≥ hard.
+        if (updated !== null) autoCompactFiredRef.current.add(convId)
         if (updated && conversationRef.current?.id === convId) {
           setActiveConversation(updated)
           setStreamVersion((v) => v + 1)
