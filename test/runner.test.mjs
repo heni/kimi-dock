@@ -75,3 +75,22 @@ test('a spawn failure reports output and an exit (no stuck running entry)', asyn
   assert.equal(result.signal, null)
   assert.ok(result.output.includes('Failed to start'))
 })
+
+test('onSpawned reports the pid synchronously inside startProcess', async () => {
+  const seen = []
+  const result = await new Promise((resolve) => {
+    const id = startProcess({
+      command: 'echo spawned-pid',
+      cwd: '/tmp',
+      onSpawned: (pid) => seen.push(pid),
+      onOutput: () => {},
+      onExit: (code, signal) => resolve({ id, code, signal })
+    })
+    // The pid is known before startProcess returns — the process registry
+    // relies on this for the gate → spawn → register atomic stretch.
+    assert.equal(seen.length, 1)
+    assert.equal(typeof seen[0], 'number')
+    assert.ok(seen[0] > 0)
+  })
+  assert.equal(result.code, 0)
+})

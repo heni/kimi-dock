@@ -26,6 +26,9 @@ export interface JailRunOptions {
   // Spills the recorded (cap-bounded) output to `.out/`; returns the
   // workspace-relative pointer. Called only when the cap was hit.
   spillOutput: (full: string) => string
+  // The unified process registry (design doc 2026-11-29 §6.1) learns the pid
+  // here — right after the spawn, in the same synchronous stretch.
+  onSpawned?: (pid: number) => void
 }
 
 export interface JailRunResult {
@@ -99,8 +102,10 @@ export function buildBwrapArgv(chatDirReal: string, command: string): string[] {
 
 // SIGKILL the whole process group (bwrap supervisor + the sandbox init share
 // the group; one-phase stop, design doc 2026-11-29 A.5). Grace timers are
-// for interactive consoles — a jailed batch command gets none.
-function killGroup(pid: number): void {
+// for interactive consoles — a jailed batch command gets none. Exported for
+// the process registry's per-turn kill routing (§6.1): the registry stores
+// this as the record's kill closure.
+export function killProcessGroup(pid: number): void {
   try {
     process.kill(-pid, 'SIGKILL')
   } catch {
@@ -134,6 +139,7 @@ export async function runJailed(opts: JailRunOptions): Promise<JailRunResult> {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { PATH: process.env.PATH ?? '/usr/bin:/bin' }
   })
+  if (child.pid !== undefined) opts.onSpawned?.(child.pid)
 
   let settled = false
   const stdoutParts: string[] = []
@@ -164,7 +170,7 @@ export async function runJailed(opts: JailRunOptions): Promise<JailRunResult> {
       if (stopRequested) return
       stopRequested = true
       if (capped) result.outputCapped = true
-      if (child.pid !== undefined) killGroup(child.pid)
+      if (child.pid !== undefined) killProcessGroup(child.pid)
     }
 
     const onData = (parts: string[], chunk: Buffer): void => {

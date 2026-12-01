@@ -633,3 +633,72 @@ test('search refuses chained nested-quantifier shapes like ((a+))+$', async () =
   const result = JSON.parse(await dispatch(deps, 'search', { pattern: '((a+))+$' }))
   assert.match(result.error, /nested quantifiers/)
 })
+
+// --- resource-control hooks (design doc 2026-11-29 §5/§6.1; 3.10.2) ---------
+
+test('write into .tools/ consults the pre-write quota and refuses BEFORE the write', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir, {
+    checkServiceWrite: (_rel, size) =>
+      size > 5 ? 'refused: .tools/ layer is at 0.9 of 1 MB — this write would exceed it' : null
+  })
+  const refused = JSON.parse(
+    await dispatch(deps, 'write', { path: '.tools/helper.sh', content: 'way too big' })
+  )
+  assert.match(refused.error, /would exceed it/)
+  assert.ok(!fs.existsSync(path.join(chatDir, '.tools', 'helper.sh')), 'nothing hit the disk')
+  const passed = JSON.parse(
+    await dispatch(deps, 'write', { path: '.tools/ok.sh', content: 'tiny' })
+  )
+  assert.equal(passed.written, true)
+})
+
+test('read of an .out/ pointer surfaces the pointer-contract error structurally', async () => {
+  const chatDir = makeChatDir({ '.out/20261201-1.txt': 'full output\n' })
+  const { deps } = makeDeps(chatDir, {
+    verifyOutPointer: (rel) =>
+      rel === '.out/20261201-1.txt'
+        ? 'output rotated away (TTL/limit) — the full output is gone from .out/'
+        : null
+  })
+  const result = JSON.parse(await dispatch(deps, 'read', { path: '.out/20261201-1.txt' }))
+  assert.match(result.error, /rotated away/)
+})
+
+test('read of an .out/ pointer proceeds when the pointer verifies', async () => {
+  const chatDir = makeChatDir({ '.out/20261201-1.txt': 'full output\n' })
+  let checked = null
+  const { deps } = makeDeps(chatDir, {
+    verifyOutPointer: (rel) => {
+      checked = rel
+      return null
+    }
+  })
+  const result = await dispatch(deps, 'read', { path: '.out/20261201-1.txt' })
+  assert.equal(checked, '.out/20261201-1.txt')
+  assert.ok(result.includes('full output'))
+})
+
+test('run consults the global concurrency gate and refuses without spawning', async () => {
+  const chatDir = makeChatDir({ 'main.go': 'package main\n' })
+  const spawned = []
+  const { deps, runs } = makeDeps(chatDir, {
+    jailUsable: true,
+    runGate: () =>
+      'Refused: the global run concurrency limit (runMaxConcurrentGlobal=4) is reached',
+    onRunSpawned: (pid) => spawned.push(pid)
+  })
+  const result = JSON.parse(await dispatch(deps, 'run', { cmd: 'echo hi' }))
+  assert.match(result.error, /runMaxConcurrentGlobal/)
+  assert.equal(spawned.length, 0, 'the gate sits before the spawn')
+  assert.equal(runs.length, 0)
+})
+
+test('run without a gate refusal executes and reports the run to the journal', async () => {
+  const chatDir = makeChatDir({ 'main.go': 'package main\n' })
+  const { deps, runs } = makeDeps(chatDir, { jailUsable: true, runGate: () => null })
+  const result = JSON.parse(await dispatch(deps, 'run', { cmd: 'echo hello-gate' }))
+  assert.equal(result.code, 0)
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].source, 'tool')
+})

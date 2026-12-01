@@ -13,6 +13,9 @@ export interface StartOptions {
   timeoutSec?: number
   onOutput: (stream: 'stdout' | 'stderr', data: string) => void
   onExit: (code: number | null, signal: string | null) => void
+  // The unified process registry (design doc 2026-11-29 §6.1) learns the pid
+  // here — right after the spawn, in the same synchronous stretch.
+  onSpawned?: (pid: number) => void
 }
 
 interface RunningProcess {
@@ -37,6 +40,7 @@ export function startProcess(opts: StartOptions): string {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, ...(opts.env ?? {}) }
   })
+  if (child.pid !== undefined) opts.onSpawned?.(child.pid)
 
   const entry: RunningProcess = { child, timeout: null, killTimer: null, exited: false }
   running.set(id, entry)

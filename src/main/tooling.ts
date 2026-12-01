@@ -81,6 +81,19 @@ export interface ToolingDeps {
   // A tool `run` finished (exec'd, not refused): main tees it into the
   // per-chat run journal that get_run_output reads.
   recordRun?: (run: LastRun) => void
+  // --- resource control (design doc 2026-11-29 §5/§6.1; wired by main) ---
+  // Pre-write quota for initiated service writes (the `.tools/` layer):
+  // returns the refusal text, or null when the write fits the budgets.
+  checkServiceWrite?: (rel: string, sizeBytes: number) => string | null
+  // Structural check of a `.out/` pointer read: returns the error text, or
+  // null when the pointer is intact (or unknown — no ground truth).
+  verifyOutPointer?: (rel: string) => string | null
+  // Global run concurrency gate (runMaxConcurrentGlobal): refusal text or null.
+  runGate?: () => string | null
+  // The unified process registry hooks: register the pid at spawn, release
+  // the slot when the run settles (refusals never reach these).
+  onRunSpawned?: (pid: number) => void
+  onRunFinished?: () => void
 }
 
 // --- tool schemas -------------------------------------------------------------
@@ -194,6 +207,8 @@ const isOutPath = (rel: string): boolean => rel.split('/')[0] === '.out'
 
 const isRulesPath = (rel: string): boolean => rel === '.rules.md'
 
+const isToolsPath = (rel: string): boolean => rel === '.tools' || rel.startsWith('.tools/')
+
 // Structural gate for model writes to `.rules.md` (design doc §4 write):
 // the user message that started the turn must name the rules — a text check
 // on the user's words, never the model's honesty.
@@ -271,6 +286,13 @@ function readFileTool(deps: ToolingDeps, relPath: string): string {
   const rel = canonicalWorkspaceRel(deps.chatDir, relPath)
   if (isSnapshotsPath(rel)) {
     return jsonError('.snapshots/ is the rollback layer — it is not tool-addressable')
+  }
+  if (isOutPath(rel)) {
+    // Pointer contract (RC §5): a registered pointer whose backing file was
+    // rotated away or changed outside the app fails structurally, not as a
+    // generic "not found".
+    const pointerError = deps.verifyOutPointer?.(rel) ?? null
+    if (pointerError !== null) return jsonError(pointerError)
   }
   const buffer = deps.buffers.get(rel)
   if (buffer !== undefined) {
@@ -428,6 +450,13 @@ function writeTool(deps: ToolingDeps, relPath: string, content: string): string 
       `${rel} has unsaved changes in the user's editor. Ask the user to save (Ctrl+S) or discard them, then retry the write.`
     )
   }
+  // Pre-write quota for initiated service writes (design doc §8 rule 1):
+  // the `.tools/` layer is model-writable, so its budget is checked BEFORE
+  // the write — machine layers are write-then-enforce instead.
+  if (isToolsPath(rel)) {
+    const quota = deps.checkServiceWrite?.(rel, Buffer.byteLength(content, 'utf8')) ?? null
+    if (quota !== null) return jsonError(quota)
+  }
   // A brand-new chat has no directory yet: create the confined root before
   // the realpath confinement, which would throw ENOENT on a missing dir.
   fs.mkdirSync(deps.chatDir, { recursive: true })
@@ -457,6 +486,11 @@ async function runTool(
 ): Promise<string> {
   const refusal = runRefusalReason(cmd, deps.jailUsable)
   if (refusal !== null) return jsonError(refusal)
+  // Global concurrency (design doc §6.1): one registry for the tool `run`
+  // and the run panel; per-chat seriality is structural (a chat's agent loop
+  // dispatches one run at a time).
+  const gateRefusal = deps.runGate?.() ?? null
+  if (gateRefusal !== null) return jsonError(gateRefusal)
   if (!fs.existsSync(deps.chatDir)) {
     return jsonError(
       'the chat directory does not exist yet — nothing to run against; create a file first'
@@ -468,8 +502,10 @@ async function runTool(
     chatDir: deps.chatDir,
     timeoutSec: timeoutSec ?? deps.budgets.runDefaultTimeoutSec,
     outputCapBytes: deps.budgets.runMaxOutputBytes,
-    spillOutput: (full) => offloadToOut(deps.chatDir, full, deps.budgets).pointer
+    spillOutput: (full) => offloadToOut(deps.chatDir, full, deps.budgets).pointer,
+    onSpawned: (pid) => deps.onRunSpawned?.(pid)
   })
+  deps.onRunFinished?.()
   if (result.error !== null) {
     return jsonError(result.error)
   }
