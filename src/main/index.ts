@@ -46,6 +46,7 @@ import {
   ToolingDeps,
   ToolingBudgets,
   StreamedRound,
+  StreamRoundFn,
   assembleToolCalls,
   toolAgentLoop,
   measureToolSchemasChars,
@@ -53,9 +54,12 @@ import {
   LastRun
 } from './tooling'
 import { ContextCalibrator, countContextChars, gateContext, estimateTokens } from './contextMeter'
-import { bwrapUsable } from './runJail'
+import { bwrapUsable, killProcessGroup } from './runJail'
 import { offloadToOut } from './outOffload'
 import { BUDGET_PARAMS, resolveBudgets, sanitizeBudgets, coerceBudgets } from './budgets'
+import { createLogSink, LogSink } from './logSink'
+import { DiskWatchdog, DiskBudgetValues } from './diskWatchdog'
+import { createProcRegistry, ProcRegistry } from './procRegistry'
 import TOOLING_SKILL from '../../resources/skills/tooling/SKILL.md?raw'
 
 // Google login: GIS only falls back to its OAuth popup flow when FedCM is
@@ -765,6 +769,7 @@ ipcMain.handle('save-settings', async (_, settings: unknown) => {
   // Budget overrides are stored clamped: an out-of-range L2 value saves as
   // its nearest legal value and the warning surfaces to the editor (design
   // doc 2026-11-29 §5 — never a silent fallback).
+  const previousValues = resolveBudgets(loadSettings().budgets).values
   const resolved = resolveBudgets(sanitized.budgets)
   const clampedBudgets: Record<string, number | boolean> = {}
   for (const key of Object.keys(sanitized.budgets)) {
@@ -773,16 +778,57 @@ ipcMain.handle('save-settings', async (_, settings: unknown) => {
   sanitized.budgets = clampedBudgets
   if (resolved.warnings.length > 0) {
     console.warn('[Budgets]', resolved.warnings.join('; '))
+    for (const warning of resolved.warnings) logService('budgets', `clamp: ${warning}`)
   }
   console.log('[IPC] save-settings called', sanitized)
   saveSettingsToFile(sanitized)
+
+  // Lowering a disk limit below what is already on disk applies in the SAME
+  // operation (RC §5/§7 point 7 — no waiting for the next sweep), and the
+  // user sees what the change rotated.
+  const DISK_LIMIT_KEYS = [
+    'diskBounds.enabled',
+    'serviceBudgetPerChatMB',
+    'outMaxMB',
+    'outMaxFiles',
+    'snapshotsMaxMB',
+    'snapshotsMaxCount',
+    'toolsMaxMB',
+    'toolsMaxFiles',
+    'workspaceServiceBudgetMB'
+  ] as const
+  // Sweep cadence keys re-arm the sweep timer only: a pure cadence change
+  // must not force-rotate anything (enforceAll stays gated on the
+  // enforcement keys above).
+  const SWEEP_CADENCE_KEYS = ['sweepIntervalMinutes', 'sweepFullWalkIntervalHours'] as const
+  let diskNotice: string | null = null
+  const diskLimitsChanged = DISK_LIMIT_KEYS.some(
+    (key) => resolved.values[key] !== previousValues[key]
+  )
+  const sweepCadenceChanged = SWEEP_CADENCE_KEYS.some(
+    (key) => resolved.values[key] !== previousValues[key]
+  )
+  if (diskLimitsChanged) {
+    try {
+      const removed = getDiskWatchdog().enforceAll()
+      if (removed > 0) {
+        diskNotice = `Disk limits changed — rotated ${String(removed)} service file(s) to fit the new budgets.`
+        logService('disk', diskNotice)
+      }
+    } catch {
+      // workspace unset — nothing to enforce
+    }
+  }
+  if (diskLimitsChanged || sweepCadenceChanged) {
+    scheduleSweeps()
+  }
 
   // Apply settings that need immediate effect
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.session.setSpellCheckerEnabled(sanitized.spellCheck)
     mainWindow.webContents.send('settings-changed', sanitized)
   }
-  return { success: true, warnings: resolved.warnings }
+  return { success: true, warnings: resolved.warnings, diskNotice }
 })
 
 // The budget registry surface for the L2 editor (design doc §8): the
@@ -918,6 +964,136 @@ function persistContextCalibration(coefficient: number): void {
   }
 }
 
+// --- Resource-control runtime (design doc 2026-11-29 §5/§6.1/§7; 3.10.2) ---
+// The service log: every resource event lands here (stream starts,
+// refusals, rotation, process actions, budget clamps) — never console-only.
+let serviceLog: LogSink | null = null
+let serviceLogLimitsKey = ''
+function logService(category: string, message: string): void {
+  try {
+    const values = resolveBudgets(loadSettings().budgets).values
+    const limits = {
+      maxBytes: (values['logMaxMB'] as number) * 1024 * 1024,
+      keepFiles: values['logKeepFiles'] as number
+    }
+    const key = `${String(limits.maxBytes)}/${String(limits.keepFiles)}`
+    if (!serviceLog) {
+      serviceLog = createLogSink(userDataFile('service.log'), limits)
+    } else if (key !== serviceLogLimitsKey) {
+      serviceLog.setLimits(limits)
+    }
+    serviceLogLimitsKey = key
+    serviceLog.log(category, message)
+  } catch {
+    // the sink itself never throws — this guards the settings read
+  }
+}
+
+function diskBudgetValues(): DiskBudgetValues {
+  const v = resolveBudgets(loadSettings().budgets).values
+  return {
+    diskBoundsEnabled: v['diskBounds.enabled'] as boolean,
+    serviceBudgetPerChatMB: v['serviceBudgetPerChatMB'] as number,
+    outMaxMB: v['outMaxMB'] as number,
+    outMaxFiles: v['outMaxFiles'] as number,
+    outTTLDays: v['outTTLDays'] as number,
+    snapshotsMaxMB: v['snapshotsMaxMB'] as number,
+    snapshotsMaxCount: v['snapshotsMaxCount'] as number,
+    toolsMaxMB: v['toolsMaxMB'] as number,
+    toolsMaxFiles: v['toolsMaxFiles'] as number,
+    workspaceServiceBudgetMB: v['workspaceServiceBudgetMB'] as number,
+    sweepReapTempHours: v['sweepReapTempHours'] as number,
+    youngFileProtectionMinutes: v['youngFileProtectionMinutes'] as number
+  }
+}
+
+// The disk watchdog owns the service-layer counters/enforcement; it is
+// unusable until a workspace root exists (every call site guards).
+let diskWatchdog: DiskWatchdog | null = null
+function getDiskWatchdog(): DiskWatchdog {
+  if (!diskWatchdog) {
+    diskWatchdog = new DiskWatchdog({
+      workspaceRoot: () => getWorkspaceRoot(), // throws while unset
+      budgets: diskBudgetValues,
+      tempDir: app.getPath('temp'),
+      onEvent: (event) => logService(event.kind, event.detail)
+    })
+  }
+  return diskWatchdog
+}
+
+// The unified process registry (tool `run` + run panel).
+let procRegistry: ProcRegistry | null = null
+function getProcRegistry(): ProcRegistry {
+  if (!procRegistry) {
+    procRegistry = createProcRegistry({
+      pidfilePath: userDataFile('process-registry.json'),
+      graceMs: () =>
+        (resolveBudgets(loadSettings().budgets).values['orphanProcessGraceMin'] as number) * 60_000,
+      log: logService
+    })
+  }
+  return procRegistry
+}
+
+// --- Sweeps (RC §5): the app's only periodic work ---------------------------
+let sweepTimer: NodeJS.Timeout | null = null
+let lastFullWalkAt = 0
+// Whether a full walk has materialized the counters yet. Stays false when
+// the workspace root was unset at startup, so the sweep tick takes the
+// first full walk as soon as the root resolves instead of waiting out the
+// full-walk cadence with zero counters.
+let fullWalkDone = false
+
+function runFullWalk(): void {
+  try {
+    const { orphans } = getDiskWatchdog().fullWalk()
+    fullWalkDone = true
+    if (orphans.length > 0) {
+      logService(
+        'disk',
+        `orphan chat directories (no conversation behind them): ${orphans.join(', ')}`
+      )
+    }
+    getProcRegistry().reapStrays()
+  } catch {
+    // workspace unset — nothing to walk yet
+  }
+}
+
+// A missed tick (sleep, suspended laptop) degrades to a full walk — the
+// catch-up rule of RC §11.
+function scheduleSweeps(): void {
+  if (sweepTimer) clearInterval(sweepTimer)
+  const values = resolveBudgets(loadSettings().budgets).values
+  const tickMs = (values['sweepIntervalMinutes'] as number) * 60_000
+  const fullMs = (values['sweepFullWalkIntervalHours'] as number) * 3600_000
+  let lastTickAt = Date.now()
+  lastFullWalkAt = Date.now()
+  sweepTimer = setInterval(() => {
+    const nowMs = Date.now()
+    const missed = nowMs - lastTickAt > tickMs * 1.5
+    lastTickAt = nowMs
+    if (nowMs - lastFullWalkAt >= fullMs || missed) {
+      lastFullWalkAt = nowMs
+      runFullWalk()
+      return
+    }
+    if (!fullWalkDone) {
+      // Workspace root set after startup (or never walked): give the new
+      // root its first walk on this tick rather than after the cadence.
+      lastFullWalkAt = nowMs
+      runFullWalk()
+      return
+    }
+    try {
+      getDiskWatchdog().sweepTick()
+    } catch {
+      // workspace unset
+    }
+  }, tickMs)
+}
+
 // `.rules.md` enters the system layer fresh on EVERY request (design doc
 // 2026-11-28 §5): main re-reads it per request; over `rulesMaxBytes` the head
 // is taken with an explicit truncation marker (design doc 2026-11-29 §4.2).
@@ -978,19 +1154,26 @@ function toolingBudgets(values: Record<string, number | boolean>): ToolingBudget
 // live — it is real model output) and the final content round streams as
 // ordinary deltas, so the renderer's per-chat queue sees one ordinary
 // (slower) streaming request.
-const STREAM_IDLE_TIMEOUT_MS = 120_000
 const STREAM_REQUEST_ID_MAX_LENGTH = 100
+// The SSE stall budget is the named registry parameter streamStallTimeoutSec
+// (resolved per stream below) — not a module constant.
 // Tooling buffer push (the renderer's unsaved drafts at stream start): the
 // renderer applies the same caps when building the payload — keep in sync
 // with TOOLING_BUFFER_* in src/renderer/src/utils/askAiTrigger.ts.
 const TOOLING_BUFFER_MAX_ENTRIES = 64
 const TOOLING_BUFFER_MAX_CHARS = 64 * 1024
 const TOOLING_BUFFER_KEY_MAX_CHARS = 512
+// The turn deadline is checked against the monotonic clock; a wall-clock
+// timer can only fire early (NTP step-back), so it re-arms at this
+// granularity instead of overshooting the budget.
+const DEADLINE_RECHECK_MS = 60_000
 
 interface ActiveChatStream {
   controller: AbortController
   idleTimer: NodeJS.Timeout | null
   idleTimedOut: boolean
+  deadlineTimer: NodeJS.Timeout | null
+  deadlineTimedOut: boolean
   // Turn steering (design doc 2026-11-29 §6.2): correction blocks pushed by
   // the renderer while this turn runs. Consumed at the agent loop's
   // tool-call boundaries; leftover blocks die with the stream (the renderer
@@ -1017,16 +1200,24 @@ async function runChatStream(
     buffers: Map<string, string>
     budgets: ToolingBudgets
     turnUserText: string
+    stallTimeoutSec: number
+    turnDeadlineSec: number
   }
 ): Promise<void> {
   const stream: ActiveChatStream = {
     controller: new AbortController(),
     idleTimer: null,
     idleTimedOut: false,
+    deadlineTimer: null,
+    deadlineTimedOut: false,
     steerBlocks: [],
     steerConsumedBlocks: 0
   }
   activeChatStreams.set(requestId, stream)
+  logService(
+    'stream',
+    `start chat=${tooling.chatId} model=${String(body.model)} requestId=${requestId}`
+  )
 
   const sendEvent = (payload: Record<string, unknown>): void => {
     if (!sender.isDestroyed()) {
@@ -1041,10 +1232,40 @@ async function runChatStream(
   }
   const armIdle = (): void => {
     clearIdle()
-    stream.idleTimer = setTimeout(() => {
-      stream.idleTimedOut = true
+    stream.idleTimer = setTimeout(
+      () => {
+        stream.idleTimedOut = true
+        stream.controller.abort()
+      },
+      Math.max(1, tooling.stallTimeoutSec) * 1000
+    )
+  }
+  // The absolute turn deadline by the monotonic clock (RC §6.1): the timer
+  // re-checks hrtime instead of trusting the wall-clock duration, and the
+  // abort kills the turn's processes through the registry before settling.
+  const startedMono = process.hrtime.bigint()
+  const deadlineMs = Math.max(1, tooling.turnDeadlineSec) * 1000
+  const clearDeadline = (): void => {
+    if (stream.deadlineTimer) {
+      clearTimeout(stream.deadlineTimer)
+      stream.deadlineTimer = null
+    }
+  }
+  const armDeadline = (): void => {
+    clearDeadline()
+    const elapsedMs = Number(process.hrtime.bigint() - startedMono) / 1e6
+    const remaining = deadlineMs - elapsedMs
+    if (remaining <= 0) {
+      stream.deadlineTimedOut = true
+      logService(
+        'stream',
+        `turn deadline reached (turnMaxDurationSec=${String(tooling.turnDeadlineSec)}) chat=${tooling.chatId}`
+      )
+      getProcRegistry().killByTurn(requestId, 'turn deadline')
       stream.controller.abort()
-    }, STREAM_IDLE_TIMEOUT_MS)
+      return
+    }
+    stream.deadlineTimer = setTimeout(armDeadline, Math.min(remaining, DEADLINE_RECHECK_MS))
   }
   // A destroyed renderer (crash, window close) must not leave the fetch
   // running (tokens cost quota). A plain reload is not covered — 'destroyed'
@@ -1192,16 +1413,25 @@ async function runChatStream(
   }
 
   try {
-    // The idle budget covers connect/first-byte too, not just the body phase.
+    // The idle budget covers connect/first-byte too, not just the body
+    // phase; the turn deadline runs beside it from the same start point.
     armIdle()
+    armDeadline()
     const chatId = tooling.chatId
     const chatDir = tooling.chatDir
     // Buffer keys and tool paths canonicalize through the same lexical
     // guard, so './src/x.go' and 'src/x.go' hit the same buffer entry.
+    // Tool `run` registry identity: the pid arrives with the spawn, the
+    // slot releases when the run settles (refusals never spawn, so no
+    // pairing leak is possible).
+    let toolRunPid: number | null = null
     const deps: ToolingDeps = {
       chatDir,
       buffers: tooling.buffers,
-      getLastRun: () => lastRunByChat.get(chatId) ?? null,
+      getLastRun: () => {
+        const ring = lastRunByChat.get(chatId)
+        return ring && ring.length > 0 ? ring[ring.length - 1] : null
+      },
       skillDocument: TOOLING_SKILL,
       budgets: tooling.budgets,
       jailUsable,
@@ -1213,14 +1443,88 @@ async function runChatStream(
         if (!sender.isDestroyed()) {
           sender.send('tooling-artifact-written', { chatId, path: rel })
         }
+        // The `write` tool lands here without passing the fs-write IPC, so
+        // nothing else marks the chat dirty: without this the pre-write
+        // quota (checkInitiatedWrite) reads the counter cache as of the
+        // last sweep — an over-cap .tools/ layer would keep accepting
+        // writes on a long-lived chat.
+        try {
+          getDiskWatchdog().noteWrite(chatId)
+        } catch {
+          // workspace unset
+        }
       },
       // Tool `run` results join the same per-chat journal the run console
       // tees into, so get_run_output sees both sources.
       recordRun: (run) => {
-        lastRunByChat.set(chatId, run)
+        pushRunRecord(chatId, run)
+        pinJournalPointer(chatId, chatDir, run.outputPointer ?? null)
+      },
+      // Pre-write quota for initiated `.tools/` writes (RC §5): refuse
+      // before the write when the layer or the chat budget would break.
+      checkServiceWrite: (rel, sizeBytes) => {
+        void rel
+        try {
+          return getDiskWatchdog().checkInitiatedWrite(chatId, sizeBytes)
+        } catch {
+          return null // workspace unset — nothing to quota against
+        }
+      },
+      // Pointer contract on `.out/` reads: rotated-away or externally
+      // modified backing files fail structurally.
+      verifyOutPointer: (rel) => {
+        try {
+          const verdict = getDiskWatchdog().verifyPointer(chatId, rel)
+          return verdict.ok ? null : verdict.reason
+        } catch {
+          return null
+        }
+      },
+      // One global concurrency pool for the tool `run` and the run panel.
+      runGate: () => {
+        const values = resolveBudgets(loadSettings().budgets).values
+        return getProcRegistry().canStart(values['runMaxConcurrentGlobal'] as number)
+      },
+      onRunSpawned: (pid) => {
+        toolRunPid = pid
+        getProcRegistry().register({
+          id: `tool-${String(pid)}`,
+          pid,
+          startTicks: null,
+          chatId,
+          turnId: requestId,
+          command: '<tool run in flight>',
+          source: 'tool',
+          startedAt: Date.now(),
+          kill: () => killProcessGroup(pid)
+        })
+      },
+      onRunFinished: () => {
+        if (toolRunPid !== null) getProcRegistry().unregister(`tool-${String(toolRunPid)}`)
+        toolRunPid = null
+        // The offload inside the run wrote machine files: keep the
+        // watchdog's counters and the chat's budgets honest in the same
+        // beat (the layer itself was rotated by the offload).
+        try {
+          getDiskWatchdog().noteWrite(chatId)
+          getDiskWatchdog().enforceChat(chatId)
+        } catch {
+          // workspace unset
+        }
       }
     }
-    await toolAgentLoop(streamRound, deps, body.model as string, body.messages as unknown[], {
+    let toolCallsSeen = 0
+    const roundWithProgress: StreamRoundFn = async (roundBody) => {
+      const round = await streamRound(roundBody)
+      if (round.toolCalls.length > 0) {
+        // Live turn-weight indication (RC §9 minimal): the header shows the
+        // running tool-call count while the turn works.
+        toolCallsSeen += round.toolCalls.length
+        sendEvent({ type: 'progress', toolCalls: toolCallsSeen })
+      }
+      return round
+    }
+    await toolAgentLoop(roundWithProgress, deps, body.model as string, body.messages as unknown[], {
       // Tool-call boundary: merge EVERY block pushed since the last
       // boundary into one insertion (≤1 per boundary by construction) and
       // count the renderer's blocks — the renderer settles delivery by
@@ -1240,10 +1544,18 @@ async function runChatStream(
     sendEvent({ type: 'done', aborted: false, steerConsumed: stream.steerConsumedBlocks })
   } catch (error) {
     if (stream.controller.signal.aborted) {
+      // Whatever the abort's reason, the turn's processes die with it
+      // (RC §6.1: interruption/end kills the tree).
+      getProcRegistry().killByTurn(requestId, 'stream aborted')
       if (stream.idleTimedOut) {
         sendEvent({
           type: 'error',
-          message: `The stream stalled (no data for ${STREAM_IDLE_TIMEOUT_MS / 1000} s)`
+          message: `The stream stalled (no data for ${String(tooling.stallTimeoutSec)} s — the streamStallTimeoutSec budget)`
+        })
+      } else if (stream.deadlineTimedOut) {
+        sendEvent({
+          type: 'error',
+          message: `The turn exceeded its time budget (turnMaxDurationSec=${String(tooling.turnDeadlineSec)} s) and was interrupted. Re-send to continue.`
         })
       } else {
         sendEvent({
@@ -1256,11 +1568,12 @@ async function runChatStream(
         })
       }
     } else {
-      console.error('[API Stream] Error:', error)
+      logService('stream', `error chat=${tooling.chatId}: ${(error as Error).message}`)
       sendEvent({ type: 'error', message: (error as Error).message })
     }
   } finally {
     clearIdle()
+    clearDeadline()
     sender.removeListener('destroyed', onSenderDestroyed)
     activeChatStreams.delete(requestId)
   }
@@ -1297,6 +1610,8 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
     buffers: Map<string, string>
     budgets: ToolingBudgets
     turnUserText: string
+    stallTimeoutSec: number
+    turnDeadlineSec: number
   }
   try {
     const chatId = payload.tooling.chatId
@@ -1313,6 +1628,10 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
     })
     if (!gate.ok) {
       const estimated = estimateTokens(gate.usedChars, getContextCalibrator().charsPerToken)
+      logService(
+        'context',
+        `gate refusal chat=${String(payload.tooling.chatId)}: ${String(gate.usedChars)}/${String(gate.budgetChars)} chars (≈${String(estimated)} tokens)`
+      )
       return {
         success: false,
         code: 'context_exceeded',
@@ -1361,7 +1680,15 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
         }
       }
     }
-    tooling = { chatId, chatDir, buffers, budgets: toolingBudgets(budgetValues), turnUserText }
+    tooling = {
+      chatId,
+      chatDir,
+      buffers,
+      budgets: toolingBudgets(budgetValues),
+      turnUserText,
+      stallTimeoutSec: budgetValues['streamStallTimeoutSec'] as number,
+      turnDeadlineSec: budgetValues['turnMaxDurationSec'] as number
+    }
   } catch (error) {
     return { success: false, error: (error as Error).message }
   }
@@ -1551,10 +1878,87 @@ ipcMain.handle('fs-write', async (_, relPath: unknown, content: unknown) => {
     if (typeof relPath !== 'string') throw new Error('Invalid path')
     if (typeof content !== 'string') throw new Error('Invalid content')
     writeTextFile(getWorkspaceRoot(), relPath, content)
+    // A user/AI write may land in a service layer (`.tools/` scripts):
+    // keep the watchdog's counters honest between sweeps.
+    const chatId = relPath.split('/')[0]
+    try {
+      getDiskWatchdog().noteWrite(chatId)
+    } catch {
+      // workspace unset
+    }
     return { success: true }
   } catch (error) {
     return { success: false, error: (error as Error).message }
   }
+})
+
+// --- Resource-control surfaces (design doc 2026-11-29 §9; 3.10.2) -----------
+
+// The chat header's disk counter: service-layer bytes of one chat directory.
+ipcMain.handle('fs-service-usage', async (_, chatId: unknown) => {
+  try {
+    if (typeof chatId !== 'string' || chatId.length === 0) throw new Error('Invalid chat id')
+    const usage = getDiskWatchdog().usageForChat(chatId)
+    return { success: true, bytes: usage.totalBytes }
+  } catch (error) {
+    // Workspace unset reads as "nothing used" — the counter shows 0.
+    return { success: true, bytes: 0 }
+  }
+})
+
+// The settings disk block: the workspace-wide service bytes against the
+// global backstop budget, plus the filesystem's free space (RC §5
+// observability). Counters are warm from the startup full walk.
+ipcMain.handle('disk-status', async () => {
+  try {
+    const watchdog = getDiskWatchdog()
+    const root = getWorkspaceRoot()
+    const serviceBytes = watchdog.totalServiceBytes()
+    let fsFreeBytes = 0
+    try {
+      const stat = fs.statfsSync(root)
+      fsFreeBytes = stat.bsize * stat.bavail
+    } catch {
+      fsFreeBytes = 0
+    }
+    const values = resolveBudgets(loadSettings().budgets).values
+    return {
+      success: true,
+      serviceBytes,
+      serviceBudgetBytes: (values['workspaceServiceBudgetMB'] as number) * 1024 * 1024,
+      fsFreeBytes
+    }
+  } catch (error) {
+    return { success: false, error: (error as Error).message }
+  }
+})
+
+// The chat header's context counter: the constant tool-schema block and the
+// calibrated chars-per-token coefficient — the message chars are counted in
+// the renderer over the very assembly it sends.
+ipcMain.handle('context-meter-info', async () => {
+  return {
+    success: true,
+    toolSchemasChars: TOOLING_SCHEMAS_CHARS,
+    charsPerToken: getContextCalibrator().charsPerToken
+  }
+})
+
+// The renderer announces the conversation ids it knows (the offline DB is
+// renderer-side; this is the allowed renderer→main direction). The full
+// walk classifies orphan directories against this set (RC-D.14).
+ipcMain.handle('tooling-announce-chats', async (_, ids: unknown) => {
+  if (!Array.isArray(ids)) return { success: false, error: 'Invalid ids' }
+  const set = new Set<string>()
+  for (const id of ids) {
+    if (typeof id === 'string' && /^[^/\\]+$/.test(id) && id !== '.' && id !== '..') set.add(id)
+  }
+  try {
+    getDiskWatchdog().setKnownChats(set)
+  } catch {
+    // watchdog not constructible yet — the next announce lands
+  }
+  return { success: true }
 })
 
 // Resolve the command for a file: built-in table < run.json (free-form input
@@ -1609,10 +2013,44 @@ const PROC_TIMEOUT_MAX_SEC = 3600
 const PROC_SOURCE_MAX_LENGTH = 32
 const RUN_TAIL_MAX_CHARS = 8 * 1024
 
-// Last run per chat directory, teed off proc-start (and the tool `run`)
-// for get_run_output. Tails are capped; the map holds one record per
-// chat, so it cannot grow unbounded within a session.
-const lastRunByChat = new Map<string, LastRun>()
+// Run journal per chat directory: a ring of the last `journalMaxRuns`
+// records (RC-D.6), teed off proc-start (run console) and the tool `run`
+// for get_run_output. Tails are capped; the ring bounds memory by the named
+// budget. The journal is session-only (persist is T3 — a known, recorded
+// gap: after a restart get_run_output answers "no runs").
+const lastRunByChat = new Map<string, LastRun[]>()
+
+function journalMaxRuns(): number {
+  return resolveBudgets(loadSettings().budgets).values['journalMaxRuns'] as number
+}
+
+function pushRunRecord(chatId: string, run: LastRun): void {
+  const ring = lastRunByChat.get(chatId) ?? []
+  ring.push(run)
+  const cap = Math.max(1, journalMaxRuns())
+  while (ring.length > cap) ring.shift()
+  lastRunByChat.set(chatId, ring)
+}
+
+// The journal's live output pointer becomes the chat's pinned `.out/` file
+// (exempt from TTL rotation, structurally verified on reads). Registering
+// the recorded size makes external modification detectable. A record
+// without a pointer (or null) clears the pin.
+function pinJournalPointer(chatId: string, chatDir: string, pointer: string | null): void {
+  try {
+    const watchdog = getDiskWatchdog()
+    if (pointer === null) {
+      watchdog.pinPointer(chatId, null)
+      return
+    }
+    const name = pointer.split('/').pop() ?? ''
+    const size = fs.statSync(join(chatDir, pointer)).size
+    watchdog.notePointer(chatId, name, size)
+    watchdog.pinPointer(chatId, name)
+  } catch {
+    // best effort — pinning never breaks the run recording
+  }
+}
 
 const appendTail = (tail: string, data: string): string => {
   const next = tail + data
@@ -1623,7 +2061,8 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
   try {
     const root = getWorkspaceRoot()
     if (!isRecord(payload)) throw new Error('Invalid payload')
-    const chatDir = resolveChatDir(root, payload.chatId)
+    const chatId = payload.chatId as string // resolveChatDir below validates it
+    const chatDir = resolveChatDir(root, chatId)
     if (typeof payload.command !== 'string' || payload.command.trim().length === 0) {
       throw new Error('Empty command')
     }
@@ -1633,6 +2072,12 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
     if (!fs.existsSync(chatDir) || !fs.statSync(chatDir).isDirectory()) {
       throw new Error('Chat directory does not exist')
     }
+    // One global concurrency pool for the run panel and the tool `run`
+    // (design doc §6.1): the refusal names the budget and the way out.
+    const gate = getProcRegistry().canStart(
+      resolveBudgets(loadSettings().budgets).values['runMaxConcurrentGlobal'] as number
+    )
+    if (gate !== null) throw new Error(gate)
 
     // cwd: default the chat directory; a run.json cwd must stay inside it.
     let cwd = chatDir
@@ -1691,7 +2136,7 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
       stderrTail: '',
       endedAt: null
     }
-    lastRunByChat.set(payload.chatId as string, runRecord)
+    pushRunRecord(chatId, runRecord)
 
     // Output spool (design doc 2026-11-28 §4 get_run_output): the run's
     // output is teed to a bounded temp file; when the total exceeds the
@@ -1714,11 +2159,32 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
       spoolStream = null // spool is best-effort; tails still work
     }
 
+    // The unified process registry (design doc §6.1): the panel's restart
+    // semantics (stop its own previous process) stay in the runner; the
+    // registry adds the global pool, the pidfile and the reaper. The pid
+    // arrives with the spawn, synchronously inside startProcess.
+    let panelPid: number | null = null
     const id = startProcess({
       command: payload.command,
       cwd,
       env,
       timeoutSec,
+      onSpawned: (pid) => {
+        panelPid = pid
+        getProcRegistry().register({
+          id: `panel-${String(pid)}`,
+          pid,
+          startTicks: null,
+          chatId,
+          turnId: null,
+          command: payload.command as string,
+          source: 'panel',
+          startedAt: Date.now(),
+          kill: () => {
+            stopProcess(id)
+          }
+        })
+      },
       onOutput: (stream, data) => {
         if (stream === 'stdout') {
           runRecord.stdoutTail = appendTail(runRecord.stdoutTail, data)
@@ -1735,6 +2201,7 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
         }
       },
       onExit: (code, signal) => {
+        if (panelPid !== null) getProcRegistry().unregister(`panel-${String(panelPid)}`)
         runRecord.exitCode = code
         runRecord.signal = signal
         runRecord.endedAt = Date.now()
@@ -1750,9 +2217,17 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
                   youngFileProtectionMinutes: budgetValues['youngFileProtectionMinutes'] as number
                 })
                 runRecord.outputPointer = offloaded.pointer
+                pinJournalPointer(chatId, chatDir, offloaded.pointer)
               } catch {
                 // the spool is best-effort; the journal tails still answer
               }
+            }
+            pinJournalPointer(chatId, chatDir, runRecord.outputPointer ?? null)
+            try {
+              getDiskWatchdog().noteWrite(chatId)
+              getDiskWatchdog().enforceChat(chatId)
+            } catch {
+              // workspace unset
             }
             try {
               fs.unlinkSync(spoolPath)
@@ -1867,6 +2342,23 @@ app.whenReady().then(() => {
   createWindow()
   createTray()
 
+  // Resource-control startup (RC §5/§6.1): reap processes stranded by a
+  // previous crash (pid+start-time verified), take the counters' first
+  // truth from the disk, then arm the sweep cadence. Deferred a little so
+  // the window gets its head start — sweeps are tolerant of a late start
+  // (a missed tick degrades to a full walk by itself).
+  setTimeout(() => {
+    try {
+      const { reaped } = getProcRegistry().reapStrays()
+      if (reaped > 0)
+        logService('proc', `startup reaper: ${String(reaped)} stray process(es) killed`)
+    } catch {
+      // best effort
+    }
+    runFullWalk()
+    scheduleSweeps()
+  }, 3000)
+
   // Apply startup setting
   app.setLoginItemSettings({
     openAtLogin: settings.launchOnStartup,
@@ -1886,6 +2378,8 @@ app.whenReady().then(() => {
 // must not kill the running processes.
 app.on('will-quit', () => {
   stopAllProcesses()
+  getProcRegistry().killAll('app quit')
+  if (sweepTimer) clearInterval(sweepTimer)
   abortAllChatStreams()
   if (relaunchOnQuit) app.relaunch()
 })

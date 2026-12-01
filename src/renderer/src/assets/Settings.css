@@ -909,3 +909,23 @@
 .budget-warnings li {
   margin: 2px 0;
 }
+
+/* Disk status block (workspace service bytes vs the global backstop) */
+.disk-status-section {
+  margin-top: 24px;
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  padding-top: 16px;
+}
+
+.disk-status-section h4 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  color: #fff;
+}
+
+.disk-status-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 4px;
+}

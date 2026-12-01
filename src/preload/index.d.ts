@@ -44,9 +44,13 @@ declare global {
 
       // Settings management
       getSettings: () => Promise<any>
-      saveSettings: (
-        settings: any
-      ) => Promise<{ success: boolean; error?: string; warnings?: string[] }>
+      saveSettings: (settings: any) => Promise<{
+        success: boolean
+        error?: string
+        warnings?: string[]
+        // Present when a disk-budget change rotated files in the same save.
+        diskNotice?: string | null
+      }>
       // The budget registry: parameter table + effective values + clamp warnings.
       getBudgets: () => Promise<{
         params: Array<{
@@ -95,6 +99,7 @@ declare global {
         callback: (
           event:
             | { requestId: string; type: 'delta'; content: string }
+            | { requestId: string; type: 'progress'; toolCalls: number }
             | {
                 requestId: string
                 type: 'done'
@@ -160,6 +165,24 @@ declare global {
       }>
       fsRead: (relPath: string) => Promise<{ success: boolean; content?: string; error?: string }>
       fsWrite: (relPath: string, content: string) => Promise<{ success: boolean; error?: string }>
+
+      // Resource-control counters (design doc 2026-11-29 §9; 3.10.2)
+      fsServiceUsage: (
+        chatId: string
+      ) => Promise<{ success: boolean; bytes?: number; error?: string }>
+      diskStatus: () => Promise<{
+        success: boolean
+        serviceBytes?: number
+        serviceBudgetBytes?: number
+        fsFreeBytes?: number
+        error?: string
+      }>
+      contextMeterInfo: () => Promise<{
+        success: boolean
+        toolSchemasChars?: number
+        charsPerToken?: number
+      }>
+      toolingAnnounceChats: (ids: string[]) => Promise<{ success: boolean; error?: string }>
 
       // Run console (tier 1)
       procResolve: (

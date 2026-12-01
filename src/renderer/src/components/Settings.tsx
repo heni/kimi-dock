@@ -4,6 +4,9 @@ import '../assets/Settings.css'
 interface SettingsProps {
   isOpen: boolean
   onClose: () => void
+  // Which tab to show when the modal opens (the chat header's axis counters
+  // deep-link here with 'advanced').
+  initialTab?: 'general' | 'kimi' | 'privacy' | 'advanced'
 }
 
 interface AppSettings {
@@ -134,9 +137,15 @@ function BudgetNumberRow({
   )
 }
 
-export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.Element | null {
+export default function Settings({
+  isOpen,
+  onClose,
+  initialTab
+}: SettingsProps): React.JSX.Element | null {
   const [settings, setSettings] = useState<AppSettings>(defaultSettings)
-  const [activeTab, setActiveTab] = useState<'general' | 'kimi' | 'privacy' | 'advanced'>('general')
+  const [activeTab, setActiveTab] = useState<'general' | 'kimi' | 'privacy' | 'advanced'>(
+    initialTab ?? 'general'
+  )
   const [showClearConfirm, setShowClearConfirm] = useState(false)
   const [clearType, setClearType] = useState<'all' | 'cache' | 'history' | 'cookies'>('all')
   const [storageInfo, setStorageInfo] = useState({ used: 0, quota: 0 })
@@ -159,9 +168,17 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
   const [budgetsInfo, setBudgetsInfo] = useState<BudgetsInfo | null>(null)
   // Clamps/fixes reported by the last save — shown inline, not silently.
   const [budgetWarnings, setBudgetWarnings] = useState<string[]>([])
+  // The settings disk block: workspace-wide service bytes against the global
+  // backstop budget + filesystem free space (fetched on open).
+  const [diskStatus, setDiskStatus] = useState<{
+    serviceBytes: number
+    serviceBudgetBytes: number
+    fsFreeBytes: number
+  } | null>(null)
 
   useEffect(() => {
     if (isOpen) {
+      setActiveTab(initialTab ?? 'general')
       loadData()
     }
   }, [isOpen])
@@ -242,6 +259,21 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
       } catch (error) {
         console.error('Failed to load budget registry:', error)
       }
+
+      // Load the disk status block (service bytes vs the global backstop,
+      // filesystem free space)
+      try {
+        const status = await window.api?.diskStatus?.()
+        if (status?.success) {
+          setDiskStatus({
+            serviceBytes: status.serviceBytes ?? 0,
+            serviceBudgetBytes: status.serviceBudgetBytes ?? 0,
+            fsFreeBytes: status.fsFreeBytes ?? 0
+          })
+        }
+      } catch (error) {
+        console.error('Failed to load disk status:', error)
+      }
     } catch (error) {
       console.error('Failed to load settings:', error)
     } finally {
@@ -269,7 +301,10 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
       const result = await window.api?.saveSettings?.(newSettings)
       if (result?.success) {
         setSettings(newSettings)
-        setBudgetWarnings(result.warnings ?? [])
+        setBudgetWarnings([
+          ...(result.warnings ?? []),
+          ...(result.diskNotice ? [result.diskNotice] : [])
+        ])
         // Main clamps out-of-range values before storing — re-fetch the
         // effective values so the rows show what is actually in force.
         try {
@@ -944,6 +979,34 @@ export default function Settings({ isOpen, onClose }: SettingsProps): React.JSX.
                           )
                         )}
                       </ul>
+                    )}
+                  </div>
+
+                  <div className="disk-status-section">
+                    <h4>Disk Usage</h4>
+                    <p className="budgets-note">
+                      Service layers of all chat directories (outputs, snapshots, tool scripts)
+                      against the global backstop budget. Your own artifacts are outside these
+                      limits.
+                    </p>
+                    {diskStatus && (
+                      <div className="disk-status-grid">
+                        <div className="info-item">
+                          <span>Service data</span>
+                          <span>
+                            {(diskStatus.serviceBytes / 1024 / 1024).toFixed(1)} MB of{' '}
+                            {(diskStatus.serviceBudgetBytes / 1024 / 1024).toFixed(0)} MB
+                          </span>
+                        </div>
+                        <div className="info-item">
+                          <span>Free disk space</span>
+                          <span>
+                            {diskStatus.fsFreeBytes >= 1024 * 1024 * 1024
+                              ? `${(diskStatus.fsFreeBytes / 1024 / 1024 / 1024).toFixed(1)} GB`
+                              : `${Math.max(0, Math.round(diskStatus.fsFreeBytes / 1024 / 1024))} MB`}
+                          </span>
+                        </div>
+                      </div>
                     )}
                   </div>
 

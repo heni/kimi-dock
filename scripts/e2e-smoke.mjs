@@ -155,6 +155,55 @@ try {
     if (reconnectVisible) throw new Error('Try Reconnecting must be hidden in forced mode')
     await window.screenshot({ path: `${SHOTS}/03-forced-offline.png` })
 
+    // 6b) The chat header's resource counters (3.10.2, RC §9): with a
+    // conversation open, the offline header shows the three axis counters —
+    // context "≈%", transcript "X / Y MB", service disk "X / 256 MB" — and
+    // a click lands in Settings → Advanced (Resource Limits). Needs an
+    // offline conversation in the profile; a bare profile skips gracefully.
+    // DOM clicks via evaluate: the sidebar overlay makes hit-tested clicks
+    // position-sensitive, and event delivery is what the probe checks.
+    await window.evaluate(() => document.querySelector('.menu-btn')?.click())
+    await window.waitForSelector('.conversation-sidebar', { timeout: 5000 })
+    const hasConversation = await window.evaluate(
+      () => document.querySelector('.conversation-item') !== null
+    )
+    if (hasConversation) {
+      await window.evaluate(() =>
+        document
+          .querySelector('.conversation-item')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      )
+      await window.waitForSelector('.axis-counters', { timeout: 5000 })
+      const counters = await window.evaluate(() => ({
+        context: document.querySelectorAll('.axis-counter.context').length,
+        transcript: document.querySelectorAll('.axis-counter.transcript').length,
+        disk: document.querySelectorAll('.axis-counter.disk').length,
+        texts: [...document.querySelectorAll('.axis-counter')].map((el) => el.textContent)
+      }))
+      if (counters.context !== 1 || counters.transcript !== 1 || counters.disk !== 1) {
+        throw new Error(`axis counters incomplete: ${JSON.stringify(counters)}`)
+      }
+      console.log('[e2e] Axis counters:', counters.texts.join(' | '))
+      await window.screenshot({ path: `${SHOTS}/03b-axis-counters.png` })
+      // Close the sidebar through its overlay before the hit-tested click
+      // on the counter; the settings modal must open above the chat.
+      await window.evaluate(() =>
+        document
+          .querySelector('.sidebar-overlay')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      )
+      await window.waitForSelector('.conversation-sidebar', { state: 'detached', timeout: 5000 })
+      await window.click('.axis-counter.context')
+      await window.waitForSelector('.settings-modal', { timeout: 5000 })
+      if (!(await window.isVisible('.budgets-section'))) {
+        throw new Error('counter click did not open Settings → Resource Limits')
+      }
+      await window.click('.settings-modal .close-btn')
+      await window.waitForSelector('.settings-modal', { state: 'detached', timeout: 5000 })
+    } else {
+      console.log('[e2e] Axis counters: no offline conversation in the profile — step skipped')
+    }
+
     await window.click('.force-offline-toggle')
     await window.waitForSelector('webview.kimi-webview', { timeout: 5000 })
     console.log('[e2e] Force offline: webview restored after clicking the toggle again')

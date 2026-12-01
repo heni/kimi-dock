@@ -91,6 +91,12 @@
   `get_run_output`, `search`, and a lazy `tooling_rules()` skill.
   Oversized results offload to the hidden `.out/` layer with a pointer.
   `.rules.md` — the chat rules — rides the system layer on every request.
+  Resource boundaries are named, visible and enforced in the background:
+  the chat header shows context / transcript / service-disk counters,
+  service layers rotate out by TTL and caps (young files protected, the
+  live output pointer pinned), tool runs and the run panel share one
+  global concurrency pool with turn deadlines, and every enforcement
+  event lands in the service log — Settings → Advanced tunes all of it.
 - **✨ Ask AI** — one click prefills a question about the current file's
   last run into the owning chat's composer (you review and send it). The
   chat header shows the tooling state (directory state, rules chip); in

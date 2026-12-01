@@ -71,6 +71,15 @@ class ErrorBoundary extends Component<
 
 function App(): React.JSX.Element {
   const [isSettingsOpen, setIsSettingsOpen] = useState(false)
+  const [settingsTab, setSettingsTab] = useState<'general' | 'kimi' | 'privacy' | 'advanced'>(
+    'general'
+  )
+  // The chat header's resource counters deep-link into the Resource Limits
+  // tab; everything else opens the modal on the general tab.
+  const openSettings = useCallback((tab?: 'advanced'): void => {
+    setSettingsTab(tab ?? 'general')
+    setIsSettingsOpen(true)
+  }, [])
   const [isHelpOpen, setIsHelpOpen] = useState(false)
   const [isSidebarOpen, setIsSidebarOpen] = useState(false)
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null)
@@ -343,6 +352,7 @@ function App(): React.JSX.Element {
               hasSession={hasSession}
               settingsReady={settingsLoaded}
               onAuthRequired={() => setIsSettingsOpen(true)}
+              onOpenSettings={() => openSettings('advanced')}
               onOpenArtifacts={handleOpenArtifacts}
               runSkillArmed={runSkillArmed}
               onDisarmRunSkill={() => setRunSkillArmed(false)}
@@ -383,6 +393,7 @@ function App(): React.JSX.Element {
 
         <Settings
           isOpen={isSettingsOpen}
+          initialTab={settingsTab}
           onClose={() => {
             setIsSettingsOpen(false)
             checkSession() // Refresh OAuth session status

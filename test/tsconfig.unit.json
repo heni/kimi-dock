@@ -28,6 +28,9 @@
     "../src/main/contextMeter.ts",
     "../src/main/workspace.ts",
     "../src/main/runner.ts",
-    "../src/main/budgets.ts"
+    "../src/main/budgets.ts",
+    "../src/main/logSink.ts",
+    "../src/main/diskWatchdog.ts",
+    "../src/main/procRegistry.ts"
   ]
 }

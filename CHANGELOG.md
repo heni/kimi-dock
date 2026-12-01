@@ -5,6 +5,56 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.2] - 2026-12-01
+
+### Added
+
+- **Disk watchdog** (design doc 2026-11-28 §8 + 2026-11-29 §5): the disk
+  axis of the resource-control framework over the service layers of every
+  chat directory (`.out/`, `.snapshots/`, `.tools/`). Initiated writes
+  (the model's `write` into `.tools/`) are refused BEFORE the write when
+  they would break the layer cap or the per-chat service budget, with the
+  boundary named; machine writes (offloads, run spools) are
+  write-then-enforce in the same beat. Rotation order is fixed by
+  recovery cost — TTL (`.out/`) → per-layer caps → per-chat budget →
+  the workspace-wide backstop (`workspaceServiceBudgetMB`), orphans
+  first — LRU inside a layer, files younger than
+  `youngFileProtectionMinutes` never touched. The live `.out/` pointer
+  of a chat's journal is pinned against TTL and structurally verified on
+  reads (rotated-away or externally modified outputs fail with a named
+  error). Counters are dual-accounted: event increments between sweeps,
+  incremental ticks (`sweepIntervalMinutes`) over dirty chats, full walks
+  at startup and every `sweepFullWalkIntervalHours` (also the sleep
+  catch-up), temp spool files reaped after `sweepReapTempHours`.
+  `diskBounds.enabled=false` turns enforcement and rotation off while
+  counters and sweeps keep working. Lowering a disk limit in Settings
+  applies in the same save and reports what was rotated.
+- **Unified process registry** (design doc 2026-11-29 §6.1): one registry
+  for the tool `run` and the run panel. A global concurrency pool
+  (`runMaxConcurrentGlobal`) refuses new starts with the budget named;
+  per-chat tool runs stay serial by construction. A turn's absolute
+  deadline (`turnMaxDurationSec`, monotonic clock) and the SSE stall
+  timeout (`streamStallTimeoutSec`, now a named budget instead of a
+  constant) interrupt the turn, kill its processes and settle honestly;
+  interrupting/stopping always kills the turn's process tree. A pidfile
+  in userData feeds the startup/sweep reaper: strays past
+  `orphanProcessGraceMin` are killed only when pid AND process start
+  time match (a reused pid is never touched). The run journal is now a
+  ring of `journalMaxRuns` per chat.
+- **Axis counters in the chat header** (design doc §9): three text
+  counters with different forms — context `≈%` (local char count over
+  the request assembly, chars-per-token self-calibration), transcript
+  `X / Y MB` (`transcriptMaxMB`), service disk `X / 256 MB`
+  (`serviceBudgetPerChatMB`) — each with the shared band logic (calm /
+  warn at the axis warn ratio / over), clickable into Settings →
+  Advanced. An active turn shows its running tool-call count. Settings →
+  Advanced gains a Disk Usage block: workspace service bytes against the
+  global backstop plus filesystem free space.
+- **Service log** (design doc §7): main's operational log in userData
+  (`service.log`) — stream starts, context-gate refusals, precheck/jail
+  refusals, rotation and backstop events, process registry actions,
+  budget clamps — with size-based rotation (`logMaxMB`/`logKeepFiles`).
+
 ## [3.10.1] - 2026-11-30
 
 ### Added

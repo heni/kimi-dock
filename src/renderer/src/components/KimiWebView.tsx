@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState, useRef, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useState, useRef, useCallback } from 'react'
 import { Conversation, offlineManager } from '../utils/offlineManager'
 import ChatMarkdown from './ChatMarkdown'
 import {
@@ -14,6 +14,7 @@ import {
 } from '../utils/chatFlow'
 import RUN_JSON_SKILL from '../../../../resources/skills/run-json/SKILL.md?raw'
 import { collectToolingBuffers } from '../utils/askAiTrigger'
+import { countContextChars, estimateTokens } from '../utils/contextUsage'
 import LoadingSkeleton from './LoadingSkeleton'
 import { decideOnlineTransition } from '../utils/transition'
 import '../assets/KimiWebView.css'
@@ -60,6 +61,8 @@ interface KimiWebViewProps {
   onAskAiPrefillConsumed: () => void
   // The header's rules control: open `.rules.md` of this chat in the editor.
   onOpenRules: (conversation: Conversation) => void
+  // The header's resource counters deep-link into Settings → Advanced.
+  onOpenSettings: () => void
 }
 
 export default function KimiWebView({
@@ -76,7 +79,8 @@ export default function KimiWebView({
   onDisarmRunSkill,
   askAiPrefill,
   onAskAiPrefillConsumed,
-  onOpenRules
+  onOpenRules,
+  onOpenSettings
 }: KimiWebViewProps): React.JSX.Element {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(
     navigator.onLine ? 'online' : 'offline'
@@ -105,9 +109,9 @@ export default function KimiWebView({
   // the render path re-reads the refs (deltas arrive outside React's render
   // cycle). A record lives from its stream's successful start until the
   // turn's outcome settles — one record per pass iteration.
-  const streamsRef = useRef<Map<string, { requestId: string; text: string; started: boolean }>>(
-    new Map()
-  )
+  const streamsRef = useRef<
+    Map<string, { requestId: string; text: string; started: boolean; toolCalls: number }>
+  >(new Map())
   const [streamVersion, setStreamVersion] = useState(0)
   // requestId → conversationId, for routing stream events to their chat.
   const requestConvRef = useRef<Map<string, string>>(new Map())
@@ -160,23 +164,27 @@ export default function KimiWebView({
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
   // Chat header state (design doc 2026-11-28 §6): the directory's state and
   // the `.rules.md` indicator, read through the FS gateway for the viewed
-  // chat. Refreshed on conversation change and whenever a pass starts or
-  // ends (tooling writes land mid-turn).
+  // chat; plus the disk-axis counter (service bytes) from the watchdog.
+  // Refreshed on conversation change and whenever a pass starts or ends
+  // (tooling writes land mid-turn).
   const [dirState, setDirState] = useState<'missing' | 'empty' | 'files' | null>(null)
   const [fileCount, setFileCount] = useState(0)
   const [hasRules, setHasRules] = useState(false)
+  const [diskUsage, setDiskUsage] = useState(0)
   useEffect(() => {
     const convId = activeConversation?.id
     if (!convId) {
       setDirState(null)
       setHasRules(false)
+      setDiskUsage(0)
       return
     }
     let cancelled = false
     void (async () => {
-      const [list, rules] = await Promise.all([
+      const [list, rules, usage] = await Promise.all([
         window.api?.fsListRecursive(convId),
-        window.api?.fsRead(`${convId}/.rules.md`)
+        window.api?.fsRead(`${convId}/.rules.md`),
+        window.api?.fsServiceUsage?.(convId)
       ])
       if (cancelled) return
       if (list && !list.success) {
@@ -188,11 +196,28 @@ export default function KimiWebView({
         setFileCount(count)
       }
       setHasRules(rules?.success === true)
+      setDiskUsage(typeof usage?.bytes === 'number' ? usage.bytes : 0)
     })()
     return () => {
       cancelled = true
     }
   }, [activeConversation?.id, activePasses])
+
+  // The disk watchdog classifies orphan directories against the set of
+  // conversation ids the renderer knows (the DB is renderer-side; this push
+  // is the allowed renderer→main direction). Announced at mount and on
+  // every conversation change.
+  useEffect(() => {
+    const announce = (): void => {
+      void offlineManager
+        .getAllConversations()
+        .then((all) => window.api?.toolingAnnounceChats?.(all.map((c) => c.id)))
+        .catch(() => {
+          // the watchdog works without the set (no orphan classification)
+        })
+    }
+    announce()
+  }, [activeConversation?.id])
   const messagesRef = useRef<HTMLDivElement | null>(null)
   // Stick-to-bottom: new content auto-scrolls only while the user is at the
   // bottom; someone scrolled up into history is never yanked down.
@@ -268,19 +293,44 @@ export default function KimiWebView({
     inputRef.current?.focus()
   }, [askAiPrefill])
 
-  // The named per-message cap (budget registry), enforced on the ordinary
-  // send path too — not only on steering (the F07 closure from T1-1).
+  // The resource-control budgets behind the header counters (design doc
+  // 2026-11-29 §9): fetched once, refreshed on every settings change. The
+  // per-message cap keeps its ref for the send path (the F07 closure from
+  // T1-1).
+  const [budgetValues, setBudgetValues] = useState<Record<string, number | boolean> | null>(null)
+  const [contextInfo, setContextInfo] = useState({ toolSchemasChars: 0, charsPerToken: 4 })
   const messageMaxCharsRef = useRef(32 * 1024)
   useEffect(() => {
-    void window.api
-      ?.getBudgets?.()
-      .then((budgets) => {
-        const value = budgets?.values?.messageMaxChars
-        if (typeof value === 'number' && Number.isFinite(value)) messageMaxCharsRef.current = value
-      })
-      .catch(() => {
-        // keep the default cap
-      })
+    const load = (): void => {
+      void window.api
+        ?.getBudgets?.()
+        .then((budgets) => {
+          const values = budgets?.values
+          if (!values) return
+          setBudgetValues(values)
+          const cap = values.messageMaxChars
+          if (typeof cap === 'number' && Number.isFinite(cap)) messageMaxCharsRef.current = cap
+        })
+        .catch(() => {
+          // keep the default cap
+        })
+      void window.api
+        ?.contextMeterInfo?.()
+        .then((info) => {
+          if (info?.success) {
+            setContextInfo({
+              toolSchemasChars: info.toolSchemasChars ?? 0,
+              charsPerToken: info.charsPerToken ?? 4
+            })
+          }
+        })
+        .catch(() => {
+          // keep the defaults
+        })
+    }
+    load()
+    const unsubscribe = window.api?.onSettingsChanged?.(() => load())
+    return () => unsubscribe?.()
   }, [])
 
   // The armed run.json skill rides every request as a system message
@@ -381,6 +431,13 @@ export default function KimiWebView({
       if (!record) return
       if (event.type === 'delta') {
         record.text += event.content
+        setStreamVersion((v) => v + 1)
+        return
+      }
+      if (event.type === 'progress') {
+        // Live tool-call count of this turn (RC §9 minimal turn-weight
+        // indication): replaces the header chip while the turn runs.
+        record.toolCalls = event.toolCalls
         setStreamVersion((v) => v + 1)
         return
       }
@@ -527,7 +584,7 @@ export default function KimiWebView({
           // skill) rides as system messages; main appends `.rules.md` fresh
           // from disk per request.
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
-          const record = { requestId, text: '', started: false }
+          const record = { requestId, text: '', started: false, toolCalls: 0 }
           streamsRef.current.set(conversationId, record)
           requestConvRef.current.set(requestId, conversationId)
           // Park before starting: the done/error event settles this promise.
@@ -1021,6 +1078,46 @@ export default function KimiWebView({
   const lastMessageId = allMessages[allMessages.length - 1]?.id ?? null
   const lastMessageRole = allMessages[allMessages.length - 1]?.role ?? null
 
+  // --- The three axis counters (RC §9): different forms, one band logic ---
+  // The persisted-record parts are memoized on the stored array's identity
+  // (a full char/byte walk per render would jank during streaming); the
+  // live stream's provisional text is added on top at render time.
+  const storedMessages = activeConversation?.messages
+  const transcriptBytes = useMemo(
+    () => (storedMessages ? JSON.stringify(storedMessages).length : 0),
+    [storedMessages]
+  )
+  const baseContextChars = useMemo(
+    () =>
+      (storedMessages
+        ? countContextChars([
+            { role: 'system', content: TOOLING_SYSTEM_LAYER },
+            ...(runSkillArmed ? [{ role: 'system', content: RUN_JSON_SKILL }] : []),
+            ...toApiMessages(storedMessages)
+          ])
+        : 0) + contextInfo.toolSchemasChars,
+    [storedMessages, runSkillArmed, contextInfo.toolSchemasChars]
+  )
+  const MIB = 1024 * 1024
+  const contextChars = baseContextChars + streamingText.length
+  const contextBudgetChars = Number(budgetValues?.contextBudgetChars ?? 960000)
+  const contextRatio = contextBudgetChars > 0 ? contextChars / contextBudgetChars : 0
+  const contextWarnSoft = Number(budgetValues?.contextWarnSoft ?? 0.8)
+  const contextWarnHard = Number(budgetValues?.contextWarnHard ?? 0.95)
+  const contextBand =
+    contextRatio >= contextWarnHard ? 'over' : contextRatio >= contextWarnSoft ? 'warn' : 'ok'
+  const transcriptMaxMB = Number(budgetValues?.transcriptMaxMB ?? 10)
+  const transcriptWarnRatio = Number(budgetValues?.transcriptWarnRatio ?? 0.8)
+  const transcriptRatio = transcriptBytes / (transcriptMaxMB * MIB)
+  const transcriptBand =
+    transcriptRatio >= 1 ? 'over' : transcriptRatio >= transcriptWarnRatio ? 'warn' : 'ok'
+  const serviceBudgetMB = Number(budgetValues?.serviceBudgetPerChatMB ?? 256)
+  const diskWarnRatio = Number(budgetValues?.diskWarnRatio ?? 0.8)
+  const diskRatio = diskUsage / (serviceBudgetMB * MIB)
+  const diskBand = diskRatio >= 1 ? 'over' : diskRatio >= diskWarnRatio ? 'warn' : 'ok'
+  const bandClass = (band: 'ok' | 'warn' | 'over'): string =>
+    band === 'over' ? ' over' : band === 'warn' ? ' warn' : ''
+
   // Opening a conversation — or returning to the offline view — lands on
   // the latest message and re-arms stick-to-bottom. Layout effect: scroll
   // happens before paint, so the list never flashes its top.
@@ -1081,6 +1178,39 @@ export default function KimiWebView({
               >
                 {hasRules ? 'rules ✓' : 'rules +'}
               </button>
+            </div>
+          )}
+          {activeConversation && (
+            <div className="axis-counters" aria-label="resource counters">
+              <button
+                className={`axis-counter context${bandClass(contextBand)}`}
+                onClick={onOpenSettings}
+                title={`Context window usage — ≈${estimateTokens(contextChars, contextInfo.charsPerToken).toLocaleString('en-US')} estimated tokens (${contextChars.toLocaleString('en-US')} of ${contextBudgetChars.toLocaleString('en-US')} chars, contextBudgetChars). Warn at ${String(Math.round(contextWarnSoft * 100))}%, refuse at ${String(Math.round(contextWarnHard * 100))}%.`}
+              >
+                ≈{String(Math.min(999, Math.round(contextRatio * 100)))}%
+              </button>
+              <button
+                className={`axis-counter transcript${bandClass(transcriptBand)}`}
+                onClick={onOpenSettings}
+                title={`Transcript size (${(transcriptBytes / MIB).toFixed(1)} of ${String(transcriptMaxMB)} MB, transcriptMaxMB) — warn at ${String(Math.round(transcriptWarnRatio * 100))}%. Click for Resource Limits.`}
+              >
+                {(transcriptBytes / MIB).toFixed(1)} / {transcriptMaxMB} MB
+              </button>
+              <button
+                className={`axis-counter disk${bandClass(diskBand)}`}
+                onClick={onOpenSettings}
+                title={`Service layers of this chat's directory (outputs, snapshots, tool scripts — ${(diskUsage / MIB).toFixed(1)} of ${String(serviceBudgetMB)} MB, serviceBudgetPerChatMB). Warn at ${String(Math.round(diskWarnRatio * 100))}%. Your own artifacts are outside this limit.`}
+              >
+                {diskUsage >= 100 * MIB
+                  ? String(Math.round(diskUsage / MIB))
+                  : (diskUsage / MIB).toFixed(1)}{' '}
+                / {serviceBudgetMB} MB
+              </button>
+              {queueBusyHere && (viewedStream?.toolCalls ?? 0) > 0 && (
+                <span className="axis-counter active" title="Tool calls this turn">
+                  ⏳ {viewedStream?.toolCalls} call(s)
+                </span>
+              )}
             </div>
           )}
         </div>
