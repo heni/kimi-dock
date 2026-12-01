@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.3] - 2026-12-01
+
+### Added
+
+- **Prefix compaction** (design doc 2026-11-29 §4.3 addendum): a chat's
+  older turns can be collapsed into a summary written by the model. The
+  summary replaces the prefix **only in the request assembly** — the
+  transcript keeps every turn, and deleting the summary message restores
+  the full prefix (deletion is the undo). The request assembly becomes:
+  persistent system layer + `.rules.md` (fresh from disk, unchanged) + the
+  summary as a marked context-only system message + the last K whole
+  turns (`transcriptWirePairsKeepTurns`, turn boundaries never split).
+  Re-compaction folds the previous summary's text into the new prefix.
+  The summary never carries instructions and drives no control decision —
+  quotas, rotation and counters stay deterministic; compaction events go
+  to the service log.
+- **Triggers:** a «⇤ compact» button in the chat header (with an
+  export-then-collapse choice — the transcript exports to markdown via
+  the native save dialog); a suggestion banner at ≥ `contextWarnSoft`;
+  automatic compaction once per crossing of `contextWarnHard` (named
+  toggle `contextAutoCompact`, default on). The summarizer call is one
+  non-streaming request on the same OAuth session, bounded by the named
+  `contextSummaryMaxChars` budget, with the chat directory manifest
+  attached as ground truth; failures and degenerate summaries refuse
+  honestly — the prefix stays, the chat keeps working.
+
 ## [3.10.2] - 2026-12-01
 
 ### Added
