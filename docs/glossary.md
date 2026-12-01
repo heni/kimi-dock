@@ -216,6 +216,21 @@ Rules:
   `rotateServiceLayer` lives in the watchdog, the `.out/` write shape in
   `outOffload.ts`). The T2 slice is assembly eviction, transcript
   compression and stale markers.
+- **Компактификация префикса** (_prefix compaction_) — подмена префикса
+  чата в **сборке запроса** сводкой, написанной моделью (3.10.3,
+  RC-док §4.3): запись теряет ничего — старые ходы остаются в транскрипте,
+  удаление сообщения-сводки (роль `compact`) возвращает полный префикс;
+  сводка — помеченный контекст, не инструкции, и не участвует в контуре
+  контроля (квоты и ротация детерминированы). Сборка = постоянный слой +
+  `.rules.md` + сводка + последние K ходов целиком (границы ходов не
+  разрываются). Триггеры: кнопка в шапке, предложение ≥ `contextWarnSoft`,
+  авто один раз на превышение `contextWarnHard` (`contextAutoCompact`,
+  по умолчанию вкл); вызов суммаризатора нестриминговый, лимит
+  `contextSummaryMaxChars`, манифест директории прикладывается как
+  ground truth. _Не путать с:_ **сжатие** (RC §4.2 — детерминированная
+  свёртка записи под лимиты транскрипта; механика не реализована) и с
+  исключением из сборки (RC §4.1 — детерминированное выкидывание
+  деривабельных tool-выводов; не реализовано).
 - **Run console** (_run panel_, _tier-1 run_) — the panel docked under the
   editor that runs the current file via `/bin/bash -c` with cwd = chat
   directory, streaming output, no stdin. Command resolution, later wins:
