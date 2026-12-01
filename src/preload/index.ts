@@ -97,6 +97,7 @@ contextBridge.exposeInMainWorld('api', {
     callback: (
       event:
         | { requestId: string; type: 'delta'; content: string }
+        | { requestId: string; type: 'progress'; toolCalls: number }
         | {
             requestId: string
             type: 'done'
@@ -180,6 +181,31 @@ contextBridge.exposeInMainWorld('api', {
     ipcRenderer.invoke('fs-read', relPath),
   fsWrite: (relPath: string, content: string): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke('fs-write', relPath, content),
+
+  // Resource-control counters (design doc 2026-11-29 §9; 3.10.2)
+  // The chat header's disk counter: service-layer bytes of one chat directory.
+  fsServiceUsage: (chatId: string): Promise<{ success: boolean; bytes?: number; error?: string }> =>
+    ipcRenderer.invoke('fs-service-usage', chatId),
+  // The settings disk block: workspace-wide service bytes against the global
+  // backstop budget + the filesystem's free space.
+  diskStatus: (): Promise<{
+    success: boolean
+    serviceBytes?: number
+    serviceBudgetBytes?: number
+    fsFreeBytes?: number
+    error?: string
+  }> => ipcRenderer.invoke('disk-status'),
+  // The chat header's context counter: the constant tool-schema block and
+  // the calibrated chars-per-token coefficient.
+  contextMeterInfo: (): Promise<{
+    success: boolean
+    toolSchemasChars?: number
+    charsPerToken?: number
+  }> => ipcRenderer.invoke('context-meter-info'),
+  // The renderer announces the conversation ids it knows; the disk
+  // watchdog's full walk classifies orphan directories against this set.
+  toolingAnnounceChats: (ids: string[]): Promise<{ success: boolean; error?: string }> =>
+    ipcRenderer.invoke('tooling-announce-chats', ids),
 
   // Run console (tier 1): command resolution (built-in table + run.json) and
   // process lifecycle; output/exit arrive as events
