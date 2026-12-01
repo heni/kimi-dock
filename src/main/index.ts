@@ -797,8 +797,18 @@ ipcMain.handle('save-settings', async (_, settings: unknown) => {
     'toolsMaxFiles',
     'workspaceServiceBudgetMB'
   ] as const
+  // Sweep cadence keys re-arm the sweep timer only: a pure cadence change
+  // must not force-rotate anything (enforceAll stays gated on the
+  // enforcement keys above).
+  const SWEEP_CADENCE_KEYS = ['sweepIntervalMinutes', 'sweepFullWalkIntervalHours'] as const
   let diskNotice: string | null = null
-  if (DISK_LIMIT_KEYS.some((key) => resolved.values[key] !== previousValues[key])) {
+  const diskLimitsChanged = DISK_LIMIT_KEYS.some(
+    (key) => resolved.values[key] !== previousValues[key]
+  )
+  const sweepCadenceChanged = SWEEP_CADENCE_KEYS.some(
+    (key) => resolved.values[key] !== previousValues[key]
+  )
+  if (diskLimitsChanged) {
     try {
       const removed = getDiskWatchdog().enforceAll()
       if (removed > 0) {
@@ -808,6 +818,8 @@ ipcMain.handle('save-settings', async (_, settings: unknown) => {
     } catch {
       // workspace unset — nothing to enforce
     }
+  }
+  if (diskLimitsChanged || sweepCadenceChanged) {
     scheduleSweeps()
   }
 
@@ -1027,10 +1039,16 @@ function getProcRegistry(): ProcRegistry {
 // --- Sweeps (RC §5): the app's only periodic work ---------------------------
 let sweepTimer: NodeJS.Timeout | null = null
 let lastFullWalkAt = 0
+// Whether a full walk has materialized the counters yet. Stays false when
+// the workspace root was unset at startup, so the sweep tick takes the
+// first full walk as soon as the root resolves instead of waiting out the
+// full-walk cadence with zero counters.
+let fullWalkDone = false
 
 function runFullWalk(): void {
   try {
     const { orphans } = getDiskWatchdog().fullWalk()
+    fullWalkDone = true
     if (orphans.length > 0) {
       logService(
         'disk',
@@ -1057,6 +1075,13 @@ function scheduleSweeps(): void {
     const missed = nowMs - lastTickAt > tickMs * 1.5
     lastTickAt = nowMs
     if (nowMs - lastFullWalkAt >= fullMs || missed) {
+      lastFullWalkAt = nowMs
+      runFullWalk()
+      return
+    }
+    if (!fullWalkDone) {
+      // Workspace root set after startup (or never walked): give the new
+      // root its first walk on this tick rather than after the cadence.
       lastFullWalkAt = nowMs
       runFullWalk()
       return
@@ -1417,6 +1442,16 @@ async function runChatStream(
         // conflict banner.
         if (!sender.isDestroyed()) {
           sender.send('tooling-artifact-written', { chatId, path: rel })
+        }
+        // The `write` tool lands here without passing the fs-write IPC, so
+        // nothing else marks the chat dirty: without this the pre-write
+        // quota (checkInitiatedWrite) reads the counter cache as of the
+        // last sweep — an over-cap .tools/ layer would keep accepting
+        // writes on a long-lived chat.
+        try {
+          getDiskWatchdog().noteWrite(chatId)
+        } catch {
+          // workspace unset
         }
       },
       // Tool `run` results join the same per-chat journal the run console
