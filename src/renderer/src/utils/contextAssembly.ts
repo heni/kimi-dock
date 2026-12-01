@@ -129,6 +129,45 @@ export function isDegenerateSummary(summary: string): boolean {
   return summary.trim().length < DEGENERATE_MIN_CHARS
 }
 
+// The identity of the request tail at a given moment: the id of its first
+// message (null when the tail is empty) and its length. Captured before the
+// summarizer call and re-checked against a FRESH record inside the write
+// lock — if a message landed mid-compaction the keep-window shifts, and
+// inserting the marker against the stale boundary would drop a
+// never-summarized turn below it.
+export interface TailBoundary {
+  firstId: string | null
+  length: number
+}
+
+export function tailBoundaryMatches(
+  messages: readonly Message[],
+  keepTurns: number,
+  expected: TailBoundary
+): boolean {
+  const tail = tailForRequest(messages, keepTurns)
+  return (tail[0]?.id ?? null) === expected.firstId && tail.length === expected.length
+}
+
+// §4.3: deleting the compact message is the undo — the assembly returns to
+// the full prefix. Only a 'compact' message may be removed this way; any
+// other role (or a missing id) leaves the record untouched, so wiring the
+// control to a non-summary message cannot delete transcript. The removal is
+// user-visible transcript activity — updatedAt bumps like any change.
+export function removeCompactMessage(
+  conversation: Conversation,
+  messageId: string,
+  now: number
+): Conversation {
+  const index = conversation.messages.findIndex((m) => m.id === messageId)
+  if (index < 0 || conversation.messages[index].role !== 'compact') return conversation
+  return {
+    ...conversation,
+    messages: [...conversation.messages.slice(0, index), ...conversation.messages.slice(index + 1)],
+    updatedAt: now
+  }
+}
+
 // Transcript export (markdown, §4.3): the record is the full truth — old
 // turns stay even after compaction, the summary is rendered as its own
 // section. Attachments are named but not embedded.

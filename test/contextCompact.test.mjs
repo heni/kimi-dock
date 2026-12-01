@@ -70,13 +70,32 @@ test('extractSummary: valid content, malformed bodies, empty and degenerate text
   const degenerate = (s) => s.trim().length < 10
   const ok = extractSummary(
     { choices: [{ message: { content: '  A substantive summary of what went before.  ' } }] },
-    degenerate
+    degenerate,
+    4096
   )
   assert.equal(ok, 'A substantive summary of what went before.')
-  assert.equal(extractSummary(null, degenerate), null)
-  assert.equal(extractSummary({}, degenerate), null)
-  assert.equal(extractSummary({ choices: [] }, degenerate), null)
-  assert.equal(extractSummary({ choices: [{ message: {} }] }, degenerate), null)
-  assert.equal(extractSummary({ choices: [{ message: { content: 'short' } }] }, degenerate), null)
-  assert.equal(extractSummary({ choices: [{ message: { content: '   ' } }] }, degenerate), null)
+  assert.equal(extractSummary(null, degenerate, 4096), null)
+  assert.equal(extractSummary({}, degenerate, 4096), null)
+  assert.equal(extractSummary({ choices: [] }, degenerate, 4096), null)
+  assert.equal(extractSummary({ choices: [{ message: {} }] }, degenerate, 4096), null)
+  assert.equal(
+    extractSummary({ choices: [{ message: { content: 'short' } }] }, degenerate, 4096),
+    null
+  )
+  assert.equal(
+    extractSummary({ choices: [{ message: { content: '   ' } }] }, degenerate, 4096),
+    null
+  )
+})
+
+test('extractSummary: over contextSummaryMaxChars refuses, exactly at the cap passes', () => {
+  const degenerate = () => false
+  const body = (content) => ({ choices: [{ message: { content } }] })
+  const summary = 'x'.repeat(100)
+  // The gate refuses rather than truncates — a cut summary is not the
+  // prefix's summary, and the once-per-crossing fired flag would block a
+  // corrective pass.
+  assert.equal(extractSummary(body(summary), degenerate, 99), null)
+  assert.equal(extractSummary(body(summary), degenerate, 100), summary)
+  assert.equal(extractSummary(body(summary), degenerate, 0), null)
 })

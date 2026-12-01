@@ -2047,10 +2047,13 @@ ipcMain.handle('context-compact', async (_, payload: unknown) => {
     }
     const summary = extractSummary(
       await response.json(),
-      (s) => s.trim().length < COMPACT_DEGENERATE_MIN_CHARS
+      (s) => s.trim().length < COMPACT_DEGENERATE_MIN_CHARS,
+      maxChars
     )
     if (summary === null) {
-      throw new Error('The model returned an unusable summary — the prefix is kept; try again')
+      throw new Error(
+        'The model returned an unusable summary (degenerate or exceeding contextSummaryMaxChars) — the prefix is kept; try again'
+      )
     }
     logService(
       'compact',

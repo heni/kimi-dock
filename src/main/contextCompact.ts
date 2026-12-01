@@ -7,8 +7,8 @@
 // Boundary (§4.3): the summary is context, never instructions — it rides
 // the request as a system message marked as such, and no control decision
 // ever reads it. The prompt demands the user's language and the sections
-// the design lists; the output is capped by the named contextSummaryMaxChars
-// budget passed in.
+// the design lists; the output is refused when it exceeds the named
+// contextSummaryMaxChars budget passed in.
 
 export interface ApiMessage {
   role: string
@@ -72,11 +72,16 @@ export function buildSummaryRequest(
 }
 
 // Extract the summary text from a non-streaming chat/completions body.
-// Returns null on any malformed shape — the caller maps null to the honest
-// refusal (prefix kept, notice shown).
+// Returns null on any malformed shape, on a degenerate summary, or when the
+// summary exceeds maxChars (the resolved contextSummaryMaxChars) — the
+// caller maps null to the honest refusal (prefix kept, notice shown). The
+// length gate refuses rather than truncates: a silently cut summary would
+// not be the prefix's summary, and the once-per-crossing fired flag would
+// block a corrective pass.
 export function extractSummary(
   body: unknown,
-  degenerate: (summary: string) => boolean
+  degenerate: (summary: string) => boolean,
+  maxChars: number
 ): string | null {
   if (body === null || typeof body !== 'object') return null
   const choices = (body as Record<string, unknown>).choices
@@ -89,5 +94,6 @@ export function extractSummary(
   if (typeof content !== 'string') return null
   const summary = content.trim()
   if (summary.length === 0 || degenerate(summary)) return null
+  if (summary.length > maxChars) return null
   return summary
 }

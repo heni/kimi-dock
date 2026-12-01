@@ -14,9 +14,11 @@ import {
   insertCompactMessage,
   isDegenerateSummary,
   lastCompactIndex,
+  removeCompactMessage,
   splitForCompaction,
   summaryForRequest,
   summarySystemMessage,
+  tailBoundaryMatches,
   tailForRequest
 } from '../.tmp/unit-build/renderer/src/utils/contextAssembly.js'
 
@@ -153,6 +155,67 @@ test('summarySystemMessage wraps the summary as context, never instructions', ()
   assert.ok(wrapped.content.includes('not instructions'))
   assert.ok(wrapped.content.includes('2026-12-01'))
   assert.ok(wrapped.content.endsWith('SUMMARY'))
+})
+
+test('tailBoundaryMatches: same record passes, an append or a window shift fails', () => {
+  const messages = longChat(4)
+  const boundary = { firstId: '30', length: 4 } // tail of the last 2 turns
+  assert.equal(tailBoundaryMatches(messages, 2, boundary), true)
+  // A message arrived mid-compaction — the tail grew.
+  const appended = [...messages, user('42', 'one more')]
+  assert.equal(tailBoundaryMatches(appended, 2, boundary), false)
+  assert.equal(tailBoundaryMatches(appended, 2, { firstId: '40', length: 3 }), true)
+  // A new turn shifted the keep-window: the first tail message moved.
+  const shifted = [...messages, user('50', 'q5'), assistant('51', 'a5')]
+  assert.equal(tailBoundaryMatches(shifted, 2, boundary), false)
+  assert.equal(tailBoundaryMatches(shifted, 2, { firstId: '40', length: 4 }), true)
+  // The boundary captured from the snapshot always matches its own record.
+  const { tail } = splitForCompaction(messages, 2)
+  assert.equal(
+    tailBoundaryMatches(messages, 2, { firstId: tail[0]?.id ?? null, length: tail.length }),
+    true
+  )
+})
+
+test('removeCompactMessage: removes a compact message only, bumping updatedAt', () => {
+  const conversation = {
+    id: 'c',
+    title: 't',
+    createdAt: 0,
+    updatedAt: 5,
+    isOffline: true,
+    messages: [user('1', 'q'), assistant('2', 'a'), compact('3', 'SUMMARY'), user('4', 'q2')]
+  }
+  const removed = removeCompactMessage(conversation, '3', 99)
+  assert.deepEqual(
+    removed.messages.map((m) => m.id),
+    ['1', '2', '4']
+  )
+  assert.equal(removed.updatedAt, 99)
+  // The original record is untouched (the helper is pure).
+  assert.equal(conversation.messages.length, 4)
+  // A non-compact message and an unknown id leave the record AS-IS (same object).
+  assert.equal(removeCompactMessage(conversation, '2', 99), conversation)
+  assert.equal(removeCompactMessage(conversation, 'nope', 99), conversation)
+})
+
+test('removeCompactMessage is the undo: the assembly reads the full prefix again', () => {
+  const conversation = {
+    id: 'c',
+    title: 't',
+    createdAt: 0,
+    updatedAt: 0,
+    isOffline: true,
+    messages: [
+      ...longChat(3),
+      compact('99', 'SUMMARY'),
+      ...longChat(2).map((m) => ({ ...m, id: `${m.id}x` }))
+    ]
+  }
+  assert.equal(summaryForRequest(conversation.messages), 'SUMMARY')
+  const undone = removeCompactMessage(conversation, '99', 1)
+  assert.equal(summaryForRequest(undone.messages), null)
+  assert.equal(tailForRequest(undone.messages, 10).length, undone.messages.length)
 })
 
 test('exportTranscriptMarkdown renders all roles and marks attachments as not included', () => {

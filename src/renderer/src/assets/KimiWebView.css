@@ -196,6 +196,20 @@
   margin-bottom: 4px;
 }
 
+.compact-delete {
+  background: none;
+  border: none;
+  color: #888;
+  cursor: pointer;
+  font-size: 11px;
+  margin-left: 8px;
+  padding: 0 2px;
+}
+
+.compact-delete:hover {
+  color: #fff;
+}
+
 .offline-header h2 {
   margin: 0;
   color: #fff;

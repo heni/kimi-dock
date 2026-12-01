@@ -20,9 +20,11 @@ import {
   exportTranscriptMarkdown,
   insertCompactMessage,
   lastCompactIndex,
+  removeCompactMessage,
   splitForCompaction,
   summaryForRequest,
   summarySystemMessage,
+  tailBoundaryMatches,
   tailForRequest
 } from '../utils/contextAssembly'
 import LoadingSkeleton from './LoadingSkeleton'
@@ -1195,21 +1197,41 @@ export default function KimiWebView({
   }
 
   const runCompact = useCallback(
-    async (withExport: boolean): Promise<void> => {
+    async (withExport: boolean, auto = false): Promise<boolean> => {
       const convId = activeConversation?.id
-      if (!convId || compactInflightRef.current) return
+      if (!convId || compactInflightRef.current) return false
+      // A turn in flight mutates the record (settle, steering) and its
+      // "current state" is provisional — compacting over it would summarize
+      // a moving target. The auto path skips silently and leaves the fired
+      // flag unset so the post-settle re-render re-evaluates; the manual
+      // path says why.
+      if (processingRef.current.has(convId) || streamsRef.current.has(convId)) {
+        if (!auto) {
+          setSendError({
+            convId,
+            message: 'Wait for the current turn to finish before compacting.'
+          })
+        }
+        return false
+      }
       compactInflightRef.current = true
       try {
         const current = await offlineManager.getConversation(convId)
-        if (!current) return
-        if (!hasCompactiblePrefix(current.messages, keepTurns)) return
+        if (!current) return false
+        if (!hasCompactiblePrefix(current.messages, keepTurns)) return false
         const status = await window.api?.oauthStatus?.()
         const model = status?.selectedModel || status?.models?.[0]?.id
         if (!model) {
           setSendError({ convId, message: 'Log in to compact the context.', retryHint: true })
-          return
+          return false
         }
-        const { prefix } = splitForCompaction(current.messages, keepTurns)
+        const { prefix, tail } = splitForCompaction(current.messages, keepTurns)
+        // The optimistic boundary: the summarizer runs on a snapshot, and a
+        // message may land mid-call. The insert re-derives the tail from a
+        // FRESH record under the lock and refuses if the boundary moved —
+        // against a stale window the marker would land one turn earlier and
+        // a never-summarized turn would drop from every future assembly.
+        const boundary = { firstId: tail[0]?.id ?? null, length: tail.length }
         const manifest = await buildChatManifest(convId)
         const result = await window.api?.contextCompact?.({
           chatId: convId,
@@ -1223,25 +1245,43 @@ export default function KimiWebView({
             message: result?.error ?? 'Compaction failed — the full prefix is kept.',
             retryHint: true
           })
-          return
+          return false
         }
         if (withExport) {
           const exported = await exportTranscript(current)
-          if (!exported) return // canceled or failed export — the prefix stays intact
+          if (!exported) return false // canceled or failed export — the prefix stays intact
         }
-        const updated = await withRecordLock(async () => {
-          const fresh = await offlineManager.getConversation(convId)
-          if (!fresh) return null
-          const next = insertCompactMessage(fresh, result.summary as string, Date.now(), keepTurns)
-          await offlineManager.saveConversation(next)
-          return next
-        })
+        const updated = await withRecordLock(
+          async (): Promise<Conversation | 'boundary-moved' | null> => {
+            const fresh = await offlineManager.getConversation(convId)
+            if (!fresh) return null
+            if (!tailBoundaryMatches(fresh.messages, keepTurns, boundary)) return 'boundary-moved'
+            const next = insertCompactMessage(
+              fresh,
+              result.summary as string,
+              Date.now(),
+              keepTurns
+            )
+            await offlineManager.saveConversation(next)
+            return next
+          }
+        )
+        if (updated === 'boundary-moved') {
+          setSendError({
+            convId,
+            message: 'The conversation changed while summarizing — try again.',
+            retryHint: true
+          })
+          return false
+        }
+        if (updated !== null && auto) autoCompactFiredRef.current.add(convId)
         if (updated && conversationRef.current?.id === convId) {
           setActiveConversation(updated)
           setStreamVersion((v) => v + 1)
         }
         setCompactConfirm(false)
         setSendError((prev) => (prev && prev.convId === convId ? null : prev))
+        return updated !== null
       } finally {
         compactInflightRef.current = false
       }
@@ -1249,8 +1289,37 @@ export default function KimiWebView({
     [activeConversation?.id, keepTurns, withRecordLock]
   )
 
-  // Auto-compact: once per crossing of the hard band; the fired flag resets
-  // when the thinned assembly drops back below the soft band.
+  // The compact marker's × (§4.3: deletion is the undo — requests return to
+  // the full prefix). A write control in the rules-chip family: the removal
+  // works off a FRESH read under the record lock, never off the rendered
+  // surface state, so it stays correct from any view of the chat.
+  const handleDeleteCompact = useCallback(
+    (messageId: string): void => {
+      const convId = activeConversation?.id
+      if (!convId) return
+      void (async () => {
+        const updated = await withRecordLock(async () => {
+          const fresh = await offlineManager.getConversation(convId)
+          if (!fresh) return null
+          const next = removeCompactMessage(fresh, messageId, Date.now())
+          if (next === fresh) return null // not a compact message — nothing to remove
+          await offlineManager.saveConversation(next)
+          return next
+        })
+        if (updated && conversationRef.current?.id === convId) {
+          setActiveConversation(updated)
+          setStreamVersion((v) => v + 1)
+        }
+      })()
+    },
+    [activeConversation?.id, withRecordLock]
+  )
+
+  // Auto-compact: once per crossing of the hard band; the fired flag is set
+  // by a successful run and resets when the thinned assembly drops back
+  // below the soft band. While a turn is in flight the record is a moving
+  // target — the pass is skipped WITHOUT the flag, and the post-settle
+  // re-render re-evaluates the crossing.
   useEffect(() => {
     const convId = activeConversation?.id
     if (!convId) return
@@ -1258,8 +1327,8 @@ export default function KimiWebView({
     if (contextRatio < contextWarnHard) return
     if (budgetValues?.contextAutoCompact === false) return
     if (autoCompactFiredRef.current.has(convId) || !canCompactHere) return
-    autoCompactFiredRef.current.add(convId)
-    void runCompact(false)
+    if (processingRef.current.has(convId) || streamsRef.current.has(convId)) return
+    void runCompact(false, true)
   }, [
     contextRatio,
     contextWarnSoft,
@@ -1477,6 +1546,14 @@ export default function KimiWebView({
                   <div className="compact-marker">
                     Compacted summary — requests use this instead of the turns above; delete this
                     message to restore the full prefix
+                    <button
+                      className="compact-delete"
+                      onClick={() => void handleDeleteCompact(msg.id)}
+                      title="Delete this summary — requests return to the full prefix"
+                      aria-label="Delete this summary — requests return to the full prefix"
+                    >
+                      ×
+                    </button>
                   </div>
                 )}
                 {msg.role !== 'user' ? (
