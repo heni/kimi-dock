@@ -110,7 +110,7 @@ agree on three rules:
   save time, with Cancel as the default — a save gesture must not become
   a clobber gesture [7].
 
-Here: revalidation on surface activation, window focus and run-help
+Here: revalidation on surface activation, window focus and tooling
 writes reloads clean buffers and raises the conflict banner over a
 diverged draft (the edit-time camp); the save-time guard reads the disk
 before every write — single-file and save-all. The single-file save asks

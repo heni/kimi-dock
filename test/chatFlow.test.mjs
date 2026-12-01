@@ -17,7 +17,6 @@ import {
   mergeSteerContents,
   pendingUserMessages,
   revertToPending,
-  runHelpPassInfo,
   settleInterruptedTurn,
   settleTurnOutcome,
   toApiMessages
@@ -51,16 +50,9 @@ test('appendUserMessage titles a fresh conversation from the first message', () 
   assert.equal(titled.title, 'x'.repeat(50))
 })
 
-test('appendUserMessage carries the runHelp marker when given', () => {
-  const conv = appendUserMessage(emptyConversation, {
-    id: 'm1',
-    content: 'trigger',
-    now: 200,
-    runHelp: { chatId: 'chat-7' }
-  })
-  assert.deepEqual(conv.messages[0].runHelp, { chatId: 'chat-7' })
-  const plain = appendUserMessage(conv, { id: 'm2', content: 'follow-up', now: 300 })
-  assert.equal(plain.messages[1].runHelp, undefined)
+test('appendUserMessage persists no capability markers (capability is derived, not stored)', () => {
+  const conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'trigger', now: 200 })
+  assert.equal('runHelp' in conv.messages[0], false)
 })
 
 test('toApiMessages carries each message exactly once, role/content only', () => {
@@ -147,49 +139,6 @@ test('markSentSynced ignores assistant ids in the sent set', () => {
   const m2 = conv.messages.find((m) => m.id === 'm2')
   assert.equal(reply.syncStatus, undefined)
   assert.equal(m2.syncStatus, 'synced')
-})
-
-test('runHelpPassInfo: no marker → no tools', () => {
-  const conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'hi', now: 200 })
-  assert.deepEqual(runHelpPassInfo(conv.messages), { toolsChatId: undefined })
-})
-
-test('runHelpPassInfo: trigger present → tools (the skill rides every such pass)', () => {
-  const conv = appendUserMessage(emptyConversation, {
-    id: 'm1',
-    content: 'trigger',
-    now: 200,
-    runHelp: { chatId: 'chat-7' }
-  })
-  assert.deepEqual(runHelpPassInfo(conv.messages), { toolsChatId: 'chat-7' })
-})
-
-test('runHelpPassInfo: delivered trigger → tools on the follow-up pass too', () => {
-  let conv = appendUserMessage(emptyConversation, {
-    id: 'm1',
-    content: 'trigger',
-    now: 200,
-    runHelp: { chatId: 'chat-7' }
-  })
-  conv = applyAssistantReply(conv, ['m1'], { id: 'r1', content: 'A', now: 300 })
-  conv = appendUserMessage(conv, { id: 'm2', content: 'follow-up', now: 400 })
-  assert.deepEqual(runHelpPassInfo(conv.messages), { toolsChatId: 'chat-7' })
-})
-
-test('runHelpPassInfo: the last marker wins when several triggers exist', () => {
-  let conv = appendUserMessage(emptyConversation, {
-    id: 'm1',
-    content: 'first',
-    now: 200,
-    runHelp: { chatId: 'chat-7' }
-  })
-  conv = appendUserMessage(conv, {
-    id: 'm2',
-    content: 'second',
-    now: 300,
-    runHelp: { chatId: 'chat-9' }
-  })
-  assert.equal(runHelpPassInfo(conv.messages).toolsChatId, 'chat-9')
 })
 
 // --- turn lifecycle: dispatch → steering → settle, and the crash sweep -----

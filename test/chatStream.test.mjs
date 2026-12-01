@@ -137,3 +137,35 @@ test('a non-object JSON payload is ignored', () => {
   assert.deepEqual(classifyStreamEvent('42'), { kind: 'ignore' })
   assert.deepEqual(classifyStreamEvent('"x"'), { kind: 'ignore' })
 })
+
+// --- usage (calibration input, design doc 2026-11-29 §4.1) -------------------
+
+test('a usage chunk without choices classifies as usage', () => {
+  const data = JSON.stringify({ usage: { prompt_tokens: 1234, completion_tokens: 56 } })
+  assert.deepEqual(classifyStreamEvent(data), {
+    kind: 'usage',
+    promptTokens: 1234,
+    completionTokens: 56
+  })
+})
+
+test('a usage chunk with an empty choices array classifies as usage', () => {
+  const data = JSON.stringify({ choices: [], usage: { prompt_tokens: 10 } })
+  assert.deepEqual(classifyStreamEvent(data), {
+    kind: 'usage',
+    promptTokens: 10,
+    completionTokens: null
+  })
+})
+
+test('a usage chunk with prompt_tokens 0 is ignored (degenerate observation)', () => {
+  const data = JSON.stringify({ usage: { prompt_tokens: 0, completion_tokens: 5 } })
+  assert.deepEqual(classifyStreamEvent(data), { kind: 'ignore' })
+})
+
+test('a choices chunk without usage is not usage', () => {
+  const data = JSON.stringify({
+    choices: [{ delta: { content: 'hi' }, finish_reason: null }]
+  })
+  assert.deepEqual(classifyStreamEvent(data), { kind: 'content', text: 'hi' })
+})

@@ -1,5 +1,5 @@
 // External-change reconciliation for the artifact editor: the open buffer
-// is a cache of the disk, and the disk can move underneath it — a run-help
+// is a cache of the disk, and the disk can move underneath it — a tooling write
 // write_artifact, another editor, git, the program itself. Pure decision
 // logic (no React, no IPC) so unit tests compile it with the project's tsc
 // and run it under node:test. EditorView gathers the inputs (a fresh disk

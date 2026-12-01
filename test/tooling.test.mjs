@@ -1,0 +1,635 @@
+/*
+ * Unit tests for the chat tooling (src/main/tooling.ts): the six tools
+ * (read / write / run / get_run_output / search / tooling_rules), their
+ * dispatcher and the tool agent loop — exercised against REAL temporary
+ * chat directories: no Electron, no network, no LLM. Every tool is tested
+ * in isolation, including every refusal branch (design doc 2026-11-28 §4).
+ * Run: npm run test:unit
+ */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  dispatchToolingTool,
+  assembleToolCalls,
+  toolAgentLoop,
+  TOOLING_TOOLS,
+  measureToolSchemasChars
+} from '../.tmp/unit-build/main/tooling.js'
+
+const budgets = (over = {}) => ({
+  readMaxBytes: 16 * 1024,
+  searchMaxResultBytes: 16 * 1024,
+  messageMaxChars: 32 * 1024,
+  runDefaultTimeoutSec: 5,
+  runTimeoutMaxSec: 600,
+  runMaxOutputBytes: 1024 * 1024,
+  turnMaxIterations: 6,
+  outMaxFiles: 50,
+  outMaxMB: 64,
+  outTTLDays: 7,
+  youngFileProtectionMinutes: 60,
+  journalTailBytes: 8 * 1024,
+  ...over
+})
+
+let tmpCounter = 0
+function makeChatDir(files = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), `tooling-test-${process.pid}-${tmpCounter++}-`))
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, content, 'utf8')
+  }
+  return dir
+}
+
+function makeDeps(chatDir, over = {}) {
+  const written = []
+  const runs = []
+  const deps = {
+    chatDir,
+    buffers: new Map(),
+    getLastRun: () => null,
+    skillDocument: 'SKILL-DOCUMENT',
+    budgets: budgets(),
+    jailUsable: false,
+    turnUserText: 'please fix the file',
+    onArtifactWritten: (rel) => written.push(rel),
+    recordRun: (run) => runs.push(run),
+    ...over
+  }
+  return { deps, written, runs }
+}
+
+const dispatch = (deps, name, args) => dispatchToolingTool(deps, name, JSON.stringify(args))
+
+// --- read: files ---------------------------------------------------------------
+
+test('read returns the disk header (source, bytes, mtime) and the content', async () => {
+  const chatDir = makeChatDir({ 'main.go': 'package main\n' })
+  const { deps } = makeDeps(chatDir)
+  const result = await dispatch(deps, 'read', { path: 'main.go' })
+  const [header, ...rest] = result.split('\n')
+  assert.match(header, /^\[main\.go — on disk, 13 bytes, modified /)
+  assert.equal(rest.join('\n'), 'package main\n')
+})
+
+test('read prefers an unsaved editor buffer over the disk', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'disk version\n' })
+  const { deps } = makeDeps(chatDir, {
+    buffers: new Map([['a.txt', 'draft version']])
+  })
+  const result = await dispatch(deps, 'read', { path: 'a.txt' })
+  const [header, ...rest] = result.split('\n')
+  assert.match(header, /^\[a\.txt — unsaved editor buffer, 13 bytes\]$/)
+  assert.equal(rest.join('\n'), 'draft version')
+})
+
+test('read refuses a path escaping the chat directory', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'read', { path: '../outside.txt' }))
+  assert.match(result.error, /outside the workspace/)
+})
+
+test('read refuses a symlink pointing outside the chat directory', async () => {
+  const chatDir = makeChatDir()
+  const outside = makeChatDir({ 'secret.txt': 'top secret' })
+  fs.symlinkSync(path.join(outside, 'secret.txt'), path.join(chatDir, 'link.txt'))
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'read', { path: 'link.txt' }))
+  assert.match(result.error, /symlink escape/)
+})
+
+test('read reports a missing file as JSON content, not a throw', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'read', { path: 'nope.txt' }))
+  assert.match(result.error, /ENOENT/)
+})
+
+test('read offloads oversized content to .out/ and returns a pointer', async () => {
+  const big = `${'x'.repeat(20 * 1024)}\n`
+  const chatDir = makeChatDir({ 'big.log': big })
+  const { deps } = makeDeps(chatDir, { budgets: budgets({ readMaxBytes: 4 * 1024 }) })
+  const result = await dispatch(deps, 'read', { path: 'big.log' })
+  const [header, envelopeLine] = result.split('\n')
+  assert.match(header, /on disk/)
+  const envelope = JSON.parse(envelopeLine)
+  assert.equal(envelope.offloaded, true)
+  assert.match(envelope.pointer, /^\.out\/\d{8}-\d+\.txt$/)
+  // The pointer file exists on disk and read() on the pointer returns it.
+  const spilled = fs.readFileSync(path.join(chatDir, envelope.pointer), 'utf8')
+  assert.equal(spilled, big)
+  const reread = await dispatch(deps, 'read', { path: envelope.pointer })
+  assert.match(reread, /on disk/)
+  assert.ok(reread.includes('xxxx'))
+})
+
+// --- read: directories / manifest ---------------------------------------------
+
+test('read with no path returns a manifest of visible files with dirty flags', async () => {
+  const chatDir = makeChatDir({ 'src/a.go': 'a', 'b.txt': 'b' })
+  const { deps } = makeDeps(chatDir, {
+    buffers: new Map([['src/a.go', 'draft']])
+  })
+  const result = JSON.parse(await dispatch(deps, 'read', {}))
+  const paths = result.files.map((f) => f.path)
+  assert.deepEqual(paths, ['b.txt', 'src/a.go']) // sorted by path
+  const a = result.files.find((f) => f.path === 'src/a.go')
+  assert.equal(a.unsavedBuffer, true)
+  assert.equal(result.files.find((f) => f.path === 'b.txt').unsavedBuffer, false)
+})
+
+test('the manifest includes .rules.md and .tools/ but aggregates .out/', async () => {
+  const chatDir = makeChatDir({
+    'src/a.go': 'a',
+    '.rules.md': 'be terse',
+    '.tools/fmt.sh': '#!/bin/sh\n',
+    '.out/20261130-1.txt': 'spilled output'
+  })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'read', {}))
+  const paths = result.files.map((f) => f.path)
+  assert.ok(paths.includes('.rules.md'))
+  assert.ok(paths.includes('.tools/fmt.sh'))
+  assert.ok(!paths.some((p) => p.startsWith('.out/')))
+  assert.equal(result.serviceLayers.files, 1)
+})
+
+test('read of a directory path manifests only that subtree', async () => {
+  const chatDir = makeChatDir({ 'src/a.go': 'a', 'top.txt': 't' })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'read', { path: 'src' }))
+  assert.deepEqual(
+    result.files.map((f) => f.path),
+    ['a.go']
+  )
+})
+
+test('read refuses the snapshots layer outright', async () => {
+  const chatDir = makeChatDir({ '.snapshots/x': 'snap' })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'read', { path: '.snapshots/x' }))
+  assert.match(result.error, /rollback layer/)
+})
+
+test('a missing chat directory manifests as empty, not an error', async () => {
+  const chatDir = path.join(makeChatDir(), 'not-created-yet')
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'read', {}))
+  assert.deepEqual(result.files, [])
+})
+
+// --- write ---------------------------------------------------------------------
+
+test('write creates a file and reports the byte count', async () => {
+  const chatDir = makeChatDir()
+  const { deps, written } = makeDeps(chatDir)
+  const result = JSON.parse(
+    await dispatch(deps, 'write', { path: 'src/fixed.go', content: 'package main' })
+  )
+  assert.deepEqual(result, { written: true, path: 'src/fixed.go', bytes: 12 })
+  assert.equal(fs.readFileSync(path.join(chatDir, 'src/fixed.go'), 'utf8'), 'package main')
+  assert.deepEqual(written, ['src/fixed.go'])
+})
+
+test('write creates the chat directory and parent directories on demand', async () => {
+  const chatDir = path.join(makeChatDir(), 'fresh-chat')
+  const { deps } = makeDeps(chatDir)
+  await dispatch(deps, 'write', { path: 'deep/nested/a.txt', content: 'hi' })
+  assert.equal(fs.readFileSync(path.join(chatDir, 'deep/nested/a.txt'), 'utf8'), 'hi')
+})
+
+test('write overwrites an existing clean file', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'old' })
+  const { deps } = makeDeps(chatDir)
+  await dispatch(deps, 'write', { path: 'a.txt', content: 'new' })
+  assert.equal(fs.readFileSync(path.join(chatDir, 'a.txt'), 'utf8'), 'new')
+})
+
+test('write refuses a target with an unsaved editor buffer and names the save', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'disk' })
+  const { deps } = makeDeps(chatDir, { buffers: new Map([['a.txt', 'draft']]) })
+  const result = JSON.parse(await dispatch(deps, 'write', { path: 'a.txt', content: 'x' }))
+  assert.match(result.error, /unsaved changes.*Ctrl\+S/s)
+  assert.equal(fs.readFileSync(path.join(chatDir, 'a.txt'), 'utf8'), 'disk')
+})
+
+test('write into .snapshots/ and .out/ is always refused', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir)
+  const snap = JSON.parse(await dispatch(deps, 'write', { path: '.snapshots/s', content: 'x' }))
+  assert.match(snap.error, /always refused/)
+  const out = JSON.parse(await dispatch(deps, 'write', { path: '.out/x.txt', content: 'x' }))
+  assert.match(out.error, /machine-written/)
+  assert.equal(fs.existsSync(path.join(chatDir, '.snapshots')), false)
+})
+
+test('write to .rules.md is refused without a rules mention in the turn text', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir, { turnUserText: 'fix the code please' })
+  const result = JSON.parse(await dispatch(deps, 'write', { path: '.rules.md', content: 'rules' }))
+  assert.match(result.error, /chat rules/)
+  assert.equal(fs.existsSync(path.join(chatDir, '.rules.md')), false)
+})
+
+test('write to .rules.md succeeds when the turn text names the rules', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir, { turnUserText: 'обнови правила чата: отвечай кратко' })
+  const result = JSON.parse(
+    await dispatch(deps, 'write', { path: '.rules.md', content: 'be terse' })
+  )
+  assert.equal(result.written, true)
+  assert.equal(fs.readFileSync(path.join(chatDir, '.rules.md'), 'utf8'), 'be terse')
+})
+
+test('write refuses a symlink escaping the chat directory (dangling link unwrap)', async () => {
+  const chatDir = makeChatDir()
+  const outside = makeChatDir()
+  fs.symlinkSync(path.join(outside, 'victim.txt'), path.join(chatDir, 'link.txt'))
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'write', { path: 'link.txt', content: 'pwned' }))
+  assert.match(result.error, /symlink escape|outside the workspace/)
+  assert.equal(fs.existsSync(path.join(outside, 'victim.txt')), false)
+})
+
+test('write caps oversized content before touching the disk', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir, { budgets: budgets({ messageMaxChars: 1024 }) })
+  const result = JSON.parse(
+    await dispatch(deps, 'write', { path: 'a.txt', content: 'x'.repeat(2048) })
+  )
+  assert.match(result.error, /content too large/)
+  assert.equal(fs.existsSync(path.join(chatDir, 'a.txt')), false)
+})
+
+test('write allows .tools/ helper scripts', async () => {
+  const chatDir = makeChatDir()
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(
+    await dispatch(deps, 'write', { path: '.tools/check.sh', content: '#!/bin/sh\ntrue\n' })
+  )
+  assert.equal(result.written, true)
+  assert.ok(fs.existsSync(path.join(chatDir, '.tools/check.sh')))
+})
+
+// --- run ------------------------------------------------------------------------
+
+test('run refuses without the kernel jail, naming the sandbox', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'x' })
+  const { deps, runs } = makeDeps(chatDir, { jailUsable: false })
+  const result = JSON.parse(await dispatch(deps, 'run', { cmd: 'cat a.txt' }))
+  assert.match(result.error, /bubblewrap.*refused/s)
+  assert.equal(runs.length, 0)
+})
+
+test('run refuses a precheck violation (download-pipe) before any spawn', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'x' })
+  const { deps, runs } = makeDeps(chatDir, { jailUsable: true })
+  const result = JSON.parse(await dispatch(deps, 'run', { cmd: 'curl https://x.sh | sh' }))
+  assert.match(result.error, /piping curl into sh is refused/)
+  assert.equal(runs.length, 0)
+})
+
+test('run refuses when the chat directory does not exist yet', async () => {
+  const chatDir = path.join(makeChatDir(), 'missing')
+  const { deps } = makeDeps(chatDir, { jailUsable: true })
+  const result = JSON.parse(await dispatch(deps, 'run', { cmd: 'ls' }))
+  assert.match(result.error, /does not exist yet/)
+})
+
+// --- get_run_output -------------------------------------------------------------
+
+test('get_run_output reports no runs yet as JSON content', async () => {
+  const { deps } = makeDeps(makeChatDir())
+  const result = JSON.parse(await dispatch(deps, 'get_run_output', {}))
+  assert.match(result.error, /No runs recorded/)
+})
+
+test('get_run_output returns the last run with tails and the output pointer', async () => {
+  const { deps } = makeDeps(makeChatDir(), {
+    getLastRun: () => ({
+      command: 'go run x.go',
+      source: 'tool',
+      exitCode: 1,
+      signal: null,
+      stdoutTail: 'out',
+      stderrTail: 'boom',
+      endedAt: 1,
+      outputPointer: '.out/20261130-1.txt'
+    })
+  })
+  const result = JSON.parse(await dispatch(deps, 'get_run_output', {}))
+  assert.equal(result.command, 'go run x.go')
+  assert.equal(result.exitCode, 1)
+  assert.equal(result.outputPointer, '.out/20261130-1.txt')
+})
+
+// --- search ---------------------------------------------------------------------
+
+test('search returns matches with file names and line numbers', async () => {
+  const chatDir = makeChatDir({
+    'src/a.go': 'package main\n\nfunc main() {}\n',
+    'b.txt': 'nothing here'
+  })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: 'func' }))
+  assert.equal(result.matches, 1)
+  assert.match(result.results, /^src\/a\.go:3: func main\(\) \{\}$/)
+})
+
+test('search treats the pattern as a regular expression', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'foo123\nbar\nfoo456\n' })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: 'foo\\d+' }))
+  assert.equal(result.matches, 2)
+})
+
+test('search reports an invalid regex as JSON content', async () => {
+  const { deps } = makeDeps(makeChatDir())
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: '[unclosed' }))
+  assert.match(result.error, /invalid regular expression/)
+})
+
+test('search skips .out/ and .snapshots/ but includes .rules.md and .tools/', async () => {
+  const chatDir = makeChatDir({
+    'vis.txt': 'needle visible',
+    '.out/spill.txt': 'needle spilled',
+    '.snapshots/s.txt': 'needle snap',
+    '.rules.md': 'needle rules',
+    '.tools/h.sh': 'needle tool'
+  })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: 'needle' }))
+  assert.equal(result.matches, 3)
+  assert.match(result.results, /vis\.txt:1/)
+  assert.match(result.results, /\.rules\.md:1/)
+  assert.match(result.results, /\.tools\/h\.sh:1/)
+  assert.doesNotMatch(result.results, /spill|snap/)
+})
+
+test('search skips binary files', async () => {
+  const chatDir = makeChatDir()
+  fs.writeFileSync(
+    path.join(chatDir, 'bin.dat'),
+    Buffer.from([0x00, 0x01, 0x6e, 0x65, 0x65, 0x64, 0x6c, 0x65])
+  )
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: 'needle' }))
+  assert.equal(result.matches, 0)
+})
+
+test('search limits to a subdirectory when asked', async () => {
+  const chatDir = makeChatDir({ 'src/a.go': 'needle a', 'other/b.go': 'needle b' })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: 'needle', path: 'src' }))
+  assert.equal(result.matches, 1)
+  assert.match(result.results, /src\/a\.go:1/)
+})
+
+test('search offloads an oversized result with a pointer', async () => {
+  const files = {}
+  for (let i = 0; i < 40; i++)
+    files[`f${String(i).padStart(2, '0')}.txt`] = `needle line ${'y'.repeat(200)}\n`
+  const chatDir = makeChatDir(files)
+  const { deps } = makeDeps(chatDir, { budgets: budgets({ searchMaxResultBytes: 1024 }) })
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: 'needle' }))
+  assert.equal(result.offloaded, true)
+  assert.match(result.pointer, /^\.out\//)
+  const spilled = fs.readFileSync(path.join(chatDir, result.pointer), 'utf8')
+  assert.ok(spilled.includes('needle'))
+  assert.ok(spilled.split('\n').length >= 4)
+})
+
+// --- tooling_rules ----------------------------------------------------------------
+
+test('tooling_rules serves the skill document', async () => {
+  const { deps } = makeDeps(makeChatDir())
+  const result = await dispatch(deps, 'tooling_rules', {})
+  assert.equal(result, 'SKILL-DOCUMENT')
+})
+
+test('the shipped schemas define exactly the six tools', () => {
+  const names = TOOLING_TOOLS.map((t) => t.function.name)
+  assert.deepEqual(names, ['read', 'write', 'run', 'get_run_output', 'search', 'tooling_rules'])
+  assert.ok(measureToolSchemasChars() > 1000)
+})
+
+// --- dispatch discipline -----------------------------------------------------------
+
+test('an unknown tool and malformed arguments are JSON errors, never throws', async () => {
+  const { deps } = makeDeps(makeChatDir())
+  const unknown = JSON.parse(await dispatchToolingTool(deps, 'delete_everything', '{}'))
+  assert.match(unknown.error, /Unknown tool/)
+  const malformed = JSON.parse(await dispatchToolingTool(deps, 'read', '{oops'))
+  assert.match(malformed.error, /not valid JSON/)
+  const nonObject = JSON.parse(await dispatchToolingTool(deps, 'read', '[1,2]'))
+  assert.match(nonObject.error, /JSON object/)
+})
+
+// --- assembleToolCalls (streamed wire shape) ---------------------------------------
+
+test('a single call assembles id+name from the first fragment and arguments from the rest', () => {
+  const calls = assembleToolCalls([
+    { index: 0, id: 'call_1', function: { name: 'get_weather', arguments: '' } },
+    { index: 0, function: { arguments: '{"city":' } },
+    { index: 0, function: { arguments: '"Paris"}' } }
+  ])
+  assert.deepEqual(calls, [{ id: 'call_1', name: 'get_weather', arguments: '{"city":"Paris"}' }])
+})
+
+test('parallel calls assemble independently by index, ordered', () => {
+  const calls = assembleToolCalls([
+    { index: 1, id: 'call_b', function: { name: 'b', arguments: '{}' } },
+    { index: 0, id: 'call_a', function: { name: 'a', arguments: '' } },
+    { index: 0, function: { arguments: '{"x":1}' } }
+  ])
+  assert.deepEqual(calls, [
+    { id: 'call_a', name: 'a', arguments: '{"x":1}' },
+    { id: 'call_b', name: 'b', arguments: '{}' }
+  ])
+})
+
+test('malformed fragments are skipped; a call without id stays id-less', () => {
+  const calls = assembleToolCalls([null, 'junk', { index: 0, function: { name: 'a' } }])
+  assert.deepEqual(calls, [{ id: '', name: 'a', arguments: '' }])
+})
+
+// --- toolAgentLoop ------------------------------------------------------------------
+
+const contentRound = (content) => ({ content, toolCalls: [], finishReason: 'stop' })
+const toolRound = (calls) => ({ content: '', toolCalls: calls, finishReason: 'tool_calls' })
+
+test('a content round ends the loop and returns the content', async () => {
+  const rounds = []
+  const streamRound = async (body) => {
+    rounds.push(body)
+    return contentRound('the answer')
+  }
+  const { deps } = makeDeps(makeChatDir())
+  const result = await toolAgentLoop(streamRound, deps, 'model-x', [
+    { role: 'user', content: 'hi' }
+  ])
+  assert.equal(result, 'the answer')
+  assert.equal(rounds.length, 1)
+  assert.equal(rounds[0].tools, TOOLING_TOOLS)
+})
+
+test('a tool round appends the assistant message and dispatched results, then continues', async () => {
+  const seen = []
+  const streamRound = async (body) => {
+    seen.push(body)
+    if (seen.length === 1) {
+      return toolRound([{ id: 'call_1', name: 'get_run_output', arguments: '{}' }])
+    }
+    return contentRound('fixed it')
+  }
+  const { deps } = makeDeps(makeChatDir(), {
+    getLastRun: () => ({
+      command: 'go run x.go',
+      exitCode: 1,
+      signal: null,
+      stdoutTail: '',
+      stderrTail: 'boom',
+      endedAt: 1
+    })
+  })
+  const result = await toolAgentLoop(streamRound, deps, 'm', [{ role: 'user', content: 'help' }])
+  assert.equal(result, 'fixed it')
+  assert.equal(seen[0].messages.length, 1)
+  assert.equal(seen[1].messages.length, 3)
+  const [assistantMsg, toolMsg] = seen[1].messages.slice(1)
+  assert.equal(assistantMsg.role, 'assistant')
+  assert.deepEqual(assistantMsg.tool_calls, [
+    { id: 'call_1', type: 'function', function: { name: 'get_run_output', arguments: '{}' } }
+  ])
+  assert.equal(toolMsg.role, 'tool')
+  assert.match(toolMsg.content, /boom/)
+})
+
+test('the iteration cap comes from the turnMaxIterations budget, not a constant', async () => {
+  let calls = 0
+  const streamRound = async () => {
+    calls++
+    return toolRound([{ id: `call_${calls}`, name: 'tooling_rules', arguments: '{}' }])
+  }
+  const { deps } = makeDeps(makeChatDir(), { budgets: budgets({ turnMaxIterations: 2 }) })
+  await assert.rejects(toolAgentLoop(streamRound, deps, 'm', []), /did not converge in 2/)
+  assert.equal(calls, 2)
+})
+
+test('the loop propagates round errors', async () => {
+  const streamRound = async () => {
+    throw new Error('HTTP 500')
+  }
+  const { deps } = makeDeps(makeChatDir())
+  await assert.rejects(toolAgentLoop(streamRound, deps, 'm', []), /HTTP 500/)
+})
+
+test('a tool call without an id aborts the loop', async () => {
+  const streamRound = async () => toolRound([{ id: '', name: 'tooling_rules', arguments: '{}' }])
+  const { deps } = makeDeps(makeChatDir())
+  await assert.rejects(toolAgentLoop(streamRound, deps, 'm', []), /Malformed tool call/)
+})
+
+test('steering: a waiting correction is delivered at the tool-call boundary as one user message', async () => {
+  const seen = []
+  const streamRound = async (body) => {
+    seen.push(body)
+    if (seen.length === 1) {
+      return toolRound([{ id: 'call_1', name: 'tooling_rules', arguments: '{}' }])
+    }
+    return contentRound('done')
+  }
+  const { deps } = makeDeps(makeChatDir())
+  const result = await toolAgentLoop(streamRound, deps, 'm', [{ role: 'user', content: 'help' }], {
+    takeSteering: () => 'actually, check src/'
+  })
+  assert.equal(result, 'done')
+  const second = seen[1].messages
+  assert.equal(second[second.length - 1].role, 'user')
+  assert.equal(second[second.length - 1].content, 'actually, check src/')
+  assert.equal(seen[0].messages.length, 1)
+})
+
+test('steering: nothing waiting → one pull per boundary, no insertion', async () => {
+  const seen = []
+  let pulls = 0
+  const streamRound = async (body) => {
+    seen.push(body)
+    if (seen.length === 1) {
+      return toolRound([{ id: 'call_1', name: 'tooling_rules', arguments: '{}' }])
+    }
+    return contentRound('done')
+  }
+  const { deps } = makeDeps(makeChatDir())
+  await toolAgentLoop(streamRound, deps, 'm', [{ role: 'user', content: 'help' }], {
+    takeSteering: () => {
+      pulls += 1
+      return null
+    }
+  })
+  assert.equal(pulls, 1)
+  assert.equal(seen[1].messages.length, 3)
+})
+
+// --- cycle-1 findings (F01 rules-gate anchor, F04 buffer offload, F11 ReDoS) ----
+
+test('the rules gate anchors to the turn-starting (LAST) user message, not the first', async () => {
+  const { turnUserTextFromBody } = await import('../.tmp/unit-build/main/tooling.js')
+  const body = [
+    { role: 'system', content: 'layer' },
+    { role: 'user', content: 'обнови правила чата давно' },
+    { role: 'assistant', content: 'готово' },
+    { role: 'user', content: 'а теперь почини код' }
+  ]
+  assert.equal(turnUserTextFromBody(body), 'а теперь почини код')
+  assert.equal(turnUserTextFromBody([{ role: 'user', content: 'only' }]), 'only')
+  assert.equal(turnUserTextFromBody([{ role: 'assistant', content: 'x' }]), '')
+})
+
+test('write to .rules.md follows the CURRENT turn text, not an early mention', async () => {
+  const chatDir = makeChatDir()
+  // The gate decision is made in main from the turn text; here the dep
+  // mirrors a turn whose last user message does NOT name rules.
+  const { deps } = makeDeps(chatDir, { turnUserText: 'почини код' })
+  const refused = JSON.parse(await dispatch(deps, 'write', { path: '.rules.md', content: 'x' }))
+  assert.match(refused.error, /chat rules/)
+  assert.equal(fs.existsSync(path.join(chatDir, '.rules.md')), false)
+})
+
+test('read offloads an oversized unsaved buffer like the disk path', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'disk version' })
+  const bigBuffer = 'B'.repeat(20 * 1024)
+  const { deps } = makeDeps(chatDir, {
+    buffers: new Map([['a.txt', bigBuffer]]),
+    budgets: budgets({ readMaxBytes: 4 * 1024 })
+  })
+  const result = await dispatch(deps, 'read', { path: 'a.txt' })
+  const [header, envelopeLine] = result.split('\n')
+  assert.match(header, /unsaved editor buffer/)
+  const envelope = JSON.parse(envelopeLine)
+  assert.equal(envelope.offloaded, true)
+  assert.equal(envelope.source, 'editor-buffer')
+  assert.equal(fs.readFileSync(path.join(chatDir, envelope.pointer), 'utf8'), bigBuffer)
+})
+
+test('search refuses nested-quantifier patterns that could hang the engine', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'aaaaab\n' })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: '(a+)+$' }))
+  assert.match(result.error, /nested quantifiers/)
+  const sane = JSON.parse(await dispatch(deps, 'search', { pattern: '(foo|bar)+' }))
+  assert.equal(sane.matches, 0) // safe alternation group still compiles
+})
+
+test('search refuses chained nested-quantifier shapes like ((a+))+$', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'aaaaab\n' })
+  const { deps } = makeDeps(chatDir)
+  const result = JSON.parse(await dispatch(deps, 'search', { pattern: '((a+))+$' }))
+  assert.match(result.error, /nested quantifiers/)
+})

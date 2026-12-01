@@ -37,14 +37,26 @@ import {
   readTextFile,
   writeTextFile,
   resolveInWorkspace,
-  resolveInWorkspaceReal,
   canonicalWorkspaceRel
 } from './workspace'
 import { resolveRun, substitutePlaceholders, substitutePathPlaceholders } from './runConfig'
 import { startProcess, stopProcess, stopAllProcesses } from './runner'
 import { createSseParser, classifyStreamEvent } from './chatStream'
-import { RunHelpDeps, StreamedRound, assembleToolCalls, runHelpLoop, LastRun } from './runHelp'
+import {
+  ToolingDeps,
+  ToolingBudgets,
+  StreamedRound,
+  assembleToolCalls,
+  toolAgentLoop,
+  measureToolSchemasChars,
+  turnUserTextFromBody,
+  LastRun
+} from './tooling'
+import { ContextCalibrator, countContextChars, gateContext, estimateTokens } from './contextMeter'
+import { bwrapUsable } from './runJail'
+import { offloadToOut } from './outOffload'
 import { BUDGET_PARAMS, resolveBudgets, sanitizeBudgets, coerceBudgets } from './budgets'
+import TOOLING_SKILL from '../../resources/skills/tooling/SKILL.md?raw'
 
 // Google login: GIS only falls back to its OAuth popup flow when FedCM is
 // unavailable. Disabling the FedCm feature makes navigator.credentials.get
@@ -868,23 +880,112 @@ ipcMain.handle('import-conversations', async (_, data: unknown) => {
   }
 })
 
+// --- Chat tooling state (design doc 2026-11-28 §4; 3.10.1) -------------------
+// The kernel jail is probed once: tool `run` is a safe refusal without it,
+// never a degraded unjailed execution.
+const jailUsable = bwrapUsable()
+// Constant measurement of the six tool schemas for the context gate.
+const TOOLING_SCHEMAS_CHARS = measureToolSchemasChars()
+
+// Context calibration (design doc 2026-11-29 §4.1): sliding chars-per-token
+// in memory + userData — never an L1 budget override. Lazily loaded (userData
+// paths resolve at use time, not at module import).
+let contextCalibrator: ContextCalibrator | null = null
+function getContextCalibrator(): ContextCalibrator {
+  if (contextCalibrator) return contextCalibrator
+  let initial = 4
+  try {
+    const raw = fs.readFileSync(userDataFile('tooling-calibration.json'), 'utf8')
+    const parsed: unknown = JSON.parse(raw)
+    if (isRecord(parsed) && typeof parsed.charsPerToken === 'number') {
+      initial = parsed.charsPerToken
+    }
+  } catch {
+    // no calibration yet — the default coefficient stands
+  }
+  contextCalibrator = new ContextCalibrator(initial)
+  return contextCalibrator
+}
+function persistContextCalibration(coefficient: number): void {
+  try {
+    fs.writeFileSync(
+      userDataFile('tooling-calibration.json'),
+      JSON.stringify({ charsPerToken: coefficient }),
+      'utf8'
+    )
+  } catch {
+    // best effort — the next observation re-establishes the value
+  }
+}
+
+// `.rules.md` enters the system layer fresh on EVERY request (design doc
+// 2026-11-28 §5): main re-reads it per request; over `rulesMaxBytes` the head
+// is taken with an explicit truncation marker (design doc 2026-11-29 §4.2).
+// The file itself is never touched — it is the user's artifact.
+function applyChatRules(
+  body: Record<string, unknown>,
+  chatDir: string,
+  rulesMaxBytes: number
+): void {
+  let content: string
+  try {
+    content = readTextFile(chatDir, '.rules.md')
+  } catch {
+    return // no chat directory or no rules file — no note
+  }
+  const truncated = content.length > rulesMaxBytes
+  const rulesText = truncated
+    ? `${content.slice(0, rulesMaxBytes)}\n[rules truncated to ${String(rulesMaxBytes)} chars]`
+    : content
+  const note = `\n\n## Chat rules (.rules.md)\n${rulesText}`
+  const messages = body.messages
+  if (!Array.isArray(messages)) return
+  if (messages.length > 0) {
+    const first = messages[0]
+    if (isRecord(first) && first.role === 'system' && typeof first.content === 'string') {
+      first.content += note
+      return
+    }
+  }
+  messages.unshift({ role: 'system', content: `## Chat rules (.rules.md)\n${rulesText}` })
+}
+
+function toolingBudgets(values: Record<string, number | boolean>): ToolingBudgets {
+  const n = (key: string): number => values[key] as number
+  const rangeMax = (key: string): number => BUDGET_PARAMS.find((p) => p.name === key)?.max ?? 0
+  return {
+    readMaxBytes: n('readMaxBytes'),
+    searchMaxResultBytes: n('searchMaxResultBytes'),
+    messageMaxChars: n('messageMaxChars'),
+    runDefaultTimeoutSec: n('runDefaultTimeoutSec'),
+    runTimeoutMaxSec: rangeMax('runDefaultTimeoutSec'),
+    runMaxOutputBytes: n('runMaxOutputBytes'),
+    turnMaxIterations: n('turnMaxIterations'),
+    outMaxFiles: n('outMaxFiles'),
+    outMaxMB: n('outMaxMB'),
+    outTTLDays: n('outTTLDays'),
+    youngFileProtectionMinutes: n('youngFileProtectionMinutes'),
+    journalTailBytes: n('journalTailBytes')
+  }
+}
+
 // --- Streaming chat completions ---------------------------------------------
 // The receive half of the offline chat's send queue: hard-coded to POST
-// /chat/completions with stream:true forced. Content deltas stream back as
-// kimi-api-stream-event messages; reasoning is dropped here (v1). With a
-// validated runHelp payload, main instead runs the tool-calling agent loop
-// (runHelp.ts): tool rounds are consumed internally (any content a tool
-// round carries still streams live — it is real model output) and the final
-// content round streams as ordinary deltas, so the renderer's serial queue
-// sees one ordinary (slower) streaming request.
+// /chat/completions with stream:true forced. Every offline chat carries the
+// six tools (capability is derived from the chat↔directory binding, no
+// markers): main runs the tool-calling agent loop (tooling.ts) — tool rounds
+// are consumed internally (any content a tool round carries still streams
+// live — it is real model output) and the final content round streams as
+// ordinary deltas, so the renderer's per-chat queue sees one ordinary
+// (slower) streaming request.
 const STREAM_IDLE_TIMEOUT_MS = 120_000
 const STREAM_REQUEST_ID_MAX_LENGTH = 100
-// runHelp buffer push (the renderer's unsaved drafts at stream start): the
+// Tooling buffer push (the renderer's unsaved drafts at stream start): the
 // renderer applies the same caps when building the payload — keep in sync
-// with RUN_HELP_BUFFER_* in src/renderer/src/utils/runHelp.ts.
-const RUN_HELP_BUFFER_MAX_ENTRIES = 64
-const RUN_HELP_BUFFER_MAX_CHARS = 64 * 1024
-const RUN_HELP_BUFFER_KEY_MAX_CHARS = 512
+// with TOOLING_BUFFER_* in src/renderer/src/utils/askAiTrigger.ts.
+const TOOLING_BUFFER_MAX_ENTRIES = 64
+const TOOLING_BUFFER_MAX_CHARS = 64 * 1024
+const TOOLING_BUFFER_KEY_MAX_CHARS = 512
 
 interface ActiveChatStream {
   controller: AbortController
@@ -910,7 +1011,13 @@ async function runChatStream(
   sender: Electron.WebContents,
   requestId: string,
   body: Record<string, unknown>,
-  runHelp?: { chatId: string; chatDir: string; buffers: Map<string, string> }
+  tooling: {
+    chatId: string
+    chatDir: string
+    buffers: Map<string, string>
+    budgets: ToolingBudgets
+    turnUserText: string
+  }
 ): Promise<void> {
   const stream: ActiveChatStream = {
     controller: new AbortController(),
@@ -968,10 +1075,18 @@ async function runChatStream(
     )
   })
 
+  // The last round's usage feeds the calibrator: the final round carries
+  // the fullest context of the turn, and the usage chunk that follows it
+  // prices exactly that round's measured chars (design doc 2026-11-29
+  // §4.1).
+  let lastRequestChars = 0
+  let lastUsagePromptTokens: number | null = null
+
   // One streamed round: fetch with a single 401-refresh retry, SSE parsing,
   // content deltas forwarded live, tool_calls deltas assembled. Throws on
   // any failure — the outer catch maps aborts and errors to their events.
   const streamRound = async (roundBody: Record<string, unknown>): Promise<StreamedRound> => {
+    lastRequestChars = countContextChars(roundBody.messages as unknown[]) + TOOLING_SCHEMAS_CHARS
     let accessToken = await Promise.race([ensureFreshAccessToken(), abortRace])
     if (!accessToken) throw new Error('Not logged in to Kimi account')
     const doFetch = (): Promise<Response> =>
@@ -1041,6 +1156,9 @@ async function runChatStream(
             sawFinish = true
             finishReason = classified.reason
             break
+          case 'usage':
+            lastUsagePromptTokens = classified.promptTokens
+            break
           case 'reasoning':
           case 'ignore':
             break
@@ -1076,94 +1194,48 @@ async function runChatStream(
   try {
     // The idle budget covers connect/first-byte too, not just the body phase.
     armIdle()
-    if (runHelp) {
-      const chatId = runHelp.chatId
-      const chatDir = runHelp.chatDir
-      // Buffer keys and tool paths canonicalize through the same lexical
-      // guard, so './src/x.go' and 'src/x.go' hit the same buffer entry.
-      const canonicalRel = (relPath: string): string => canonicalWorkspaceRel(chatDir, relPath)
-      const deps: RunHelpDeps = {
-        getLastRun: () => lastRunByChat.get(chatId) ?? null,
-        readArtifact: (relPath) => {
-          const rel = canonicalRel(relPath)
-          const buffer = runHelp.buffers.get(rel)
-          if (buffer !== undefined) {
-            // The unsaved editor buffer is the user's current truth.
-            return {
-              content: buffer,
-              source: 'editor-buffer',
-              sizeBytes: Buffer.byteLength(buffer, 'utf8'),
-              mtimeMs: null
-            }
-          }
-          const abs = resolveInWorkspaceReal(chatDir, rel, false)
-          const stat = fs.statSync(abs)
-          return {
-            content: readTextFile(chatDir, rel),
-            source: 'disk',
-            sizeBytes: stat.size,
-            mtimeMs: stat.mtimeMs
-          }
-        },
-        listArtifacts: () => listFilesRecursive(chatDir, '.').map((f) => f.path),
-        unsavedBuffers: () => [...runHelp.buffers.keys()],
-        writeArtifact: (relPath, content) => {
-          const rel = canonicalRel(relPath)
-          // Never write over the user's unsaved work: the refusal tells the
-          // model to ask for a save first (the draft always survives on the
-          // renderer side, but a disk write here would silently diverge).
-          if (runHelp.buffers.has(rel)) {
-            throw new Error(
-              `${rel} has unsaved changes in the user's editor. Ask the user to save (Ctrl+S) or discard them, then retry the write.`
-            )
-          }
-          // A brand-new chat has no directory yet: create the confined
-          // root before the realpath confinement, which would throw
-          // ENOENT on a missing dir (3.9.4: the first artifact
-          // bootstraps the directory). chatDir is lexically confined by
-          // resolveChatDir.
-          fs.mkdirSync(chatDir, { recursive: true })
-          resolveInWorkspaceReal(chatDir, rel, true)
-          writeTextFile(chatDir, rel, content)
-          // The editor reconciles the open file conflict-aware on this
-          // event: a clean buffer reloads; a diverged draft raises the
-          // conflict banner.
-          if (!sender.isDestroyed()) {
-            sender.send('run-help-artifact-written', { chatId, path: rel })
-          }
-          return { bytes: Buffer.byteLength(content, 'utf8') }
-        },
-        getRunJson: () => {
-          try {
-            resolveInWorkspaceReal(chatDir, 'run.json', false)
-            return readTextFile(chatDir, 'run.json')
-          } catch (error) {
-            // Only a missing run.json means "no run.json"; anything else
-            // (permissions, size, binary, a symlink escape) is reported to
-            // the model.
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-            throw error
-          }
+    const chatId = tooling.chatId
+    const chatDir = tooling.chatDir
+    // Buffer keys and tool paths canonicalize through the same lexical
+    // guard, so './src/x.go' and 'src/x.go' hit the same buffer entry.
+    const deps: ToolingDeps = {
+      chatDir,
+      buffers: tooling.buffers,
+      getLastRun: () => lastRunByChat.get(chatId) ?? null,
+      skillDocument: TOOLING_SKILL,
+      budgets: tooling.budgets,
+      jailUsable,
+      turnUserText: tooling.turnUserText,
+      onArtifactWritten: (rel) => {
+        // The editor reconciles the open file conflict-aware on this
+        // event: a clean buffer reloads; a diverged draft raises the
+        // conflict banner.
+        if (!sender.isDestroyed()) {
+          sender.send('tooling-artifact-written', { chatId, path: rel })
         }
+      },
+      // Tool `run` results join the same per-chat journal the run console
+      // tees into, so get_run_output sees both sources.
+      recordRun: (run) => {
+        lastRunByChat.set(chatId, run)
       }
-      await runHelpLoop(streamRound, deps, body.model as string, body.messages as unknown[], {
-        // Tool-call boundary: merge EVERY block pushed since the last
-        // boundary into one insertion (≤1 per boundary by construction) and
-        // count the renderer's blocks — the renderer settles delivery by
-        // that count.
-        takeSteering: () => {
-          if (stream.steerBlocks.length === 0) return null
-          const merged = stream.steerBlocks.join('\n\n')
-          stream.steerConsumedBlocks += stream.steerBlocks.length
-          stream.steerBlocks.length = 0
-          return merged
-        }
-      })
-    } else {
-      const round = await streamRound(body)
-      if (round.toolCalls.length > 0) {
-        console.warn('[API Stream] unexpected tool_calls delta (no tools sent)')
+    }
+    await toolAgentLoop(streamRound, deps, body.model as string, body.messages as unknown[], {
+      // Tool-call boundary: merge EVERY block pushed since the last
+      // boundary into one insertion (≤1 per boundary by construction) and
+      // count the renderer's blocks — the renderer settles delivery by
+      // that count.
+      takeSteering: () => {
+        if (stream.steerBlocks.length === 0) return null
+        const merged = stream.steerBlocks.join('\n\n')
+        stream.steerConsumedBlocks += stream.steerBlocks.length
+        stream.steerBlocks.length = 0
+        return merged
       }
+    })
+    if (lastUsagePromptTokens !== null && lastRequestChars > 0) {
+      const coefficient = getContextCalibrator().observe(lastRequestChars, lastUsagePromptTokens)
+      persistContextCalibration(coefficient)
     }
     sendEvent({ type: 'done', aborted: false, steerConsumed: stream.steerConsumedBlocks })
   } catch (error) {
@@ -1209,58 +1281,94 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
   if (!isRecord(payload.body)) {
     return { success: false, error: 'Invalid stream body' }
   }
-  // AI run-help: the same endpoint with tools and a main-side agent loop.
-  // chatId is validated and every tool is confined to that chat directory.
-  let runHelp: { chatId: string; chatDir: string; buffers: Map<string, string> } | undefined
-  if (payload.runHelp !== undefined) {
-    if (!isRecord(payload.runHelp) || typeof payload.runHelp.chatId !== 'string') {
-      return { success: false, error: 'Invalid runHelp payload' }
+  // Chat tooling: every offline chat carries the six tools (design doc
+  // 2026-11-28 §2/§4). chatId is validated and every tool path is confined
+  // to that chat directory.
+  if (typeof payload.body.model !== 'string' || !Array.isArray(payload.body.messages)) {
+    return { success: false, error: 'Invalid chat body' }
+  }
+  if (!isRecord(payload.tooling) || typeof payload.tooling.chatId !== 'string') {
+    return { success: false, error: 'Invalid tooling payload' }
+  }
+  const budgetValues = resolveBudgets(loadSettings().budgets).values
+  let tooling: {
+    chatId: string
+    chatDir: string
+    buffers: Map<string, string>
+    budgets: ToolingBudgets
+    turnUserText: string
+  }
+  try {
+    const chatId = payload.tooling.chatId
+    const chatDir = resolveChatDir(getWorkspaceRoot(), chatId)
+    // `.rules.md` joins the system layer per request, fresh from disk.
+    applyChatRules(payload.body, chatDir, budgetValues['rulesMaxBytes'] as number)
+    // Interim context gate (design doc 2026-11-29 §10 T1): the assembled
+    // request is measured BEFORE anything is dispatched; at ≥ the named
+    // char budget the send is refused with the named state and its paths.
+    const gate = gateContext({
+      messagesChars: countContextChars(payload.body.messages as unknown[]),
+      toolSchemasChars: TOOLING_SCHEMAS_CHARS,
+      budgetChars: budgetValues['contextBudgetChars'] as number
+    })
+    if (!gate.ok) {
+      const estimated = estimateTokens(gate.usedChars, getContextCalibrator().charsPerToken)
+      return {
+        success: false,
+        code: 'context_exceeded',
+        error:
+          `This conversation no longer fits the model's context window (≈${estimated.toLocaleString('en-US')} estimated tokens, ` +
+          `${gate.usedChars.toLocaleString('en-US')} of ${gate.budgetChars.toLocaleString('en-US')} characters). ` +
+          `Start a new chat — the ✨ button can carry the task over — export the transcript, or delete some of your messages.`
+      }
     }
-    if (typeof payload.body.model !== 'string' || !Array.isArray(payload.body.messages)) {
-      return { success: false, error: 'Invalid chat body' }
-    }
-    try {
-      const chatId = payload.runHelp.chatId
-      const chatDir = resolveChatDir(getWorkspaceRoot(), chatId)
-      // A missing chat directory is NOT an error: a brand-new chat gets
-      // its directory on the first write_artifact (writeTextFile mkdirs),
-      // list_artifacts answers with an empty list, get_run_output with
-      // "no runs". Fail-fast here would make the ✨ bootstrap of the
-      // first artifact impossible (3.9.4).
-      // The unsaved editor buffers of this chat, pushed per pass so the
-      // tools read the user's current truth instead of the stale disk.
-      const buffers = new Map<string, string>()
-      if (payload.runHelp.buffers !== undefined) {
-        if (!isRecord(payload.runHelp.buffers)) {
-          return { success: false, error: 'Invalid runHelp payload' }
+    // The user message that started THIS turn — the deterministic gate
+    // for model writes to `.rules.md` (design doc §4 write). Steering
+    // blocks arrive after this snapshot; a rules change requested
+    // mid-turn starts the NEXT turn with the gate open.
+    const turnUserText = turnUserTextFromBody(payload.body.messages as unknown[])
+    // A missing chat directory is NOT an error: a brand-new chat gets its
+    // directory on the first write (writeTextFile mkdirs), read('.')
+    // answers with an empty manifest, get_run_output with "no runs".
+    // The unsaved editor buffers of this chat, pushed per pass so the
+    // tools read the user's current truth instead of the stale disk.
+    const buffers = new Map<string, string>()
+    if (payload.tooling.buffers !== undefined) {
+      if (!isRecord(payload.tooling.buffers)) {
+        return { success: false, error: 'Invalid tooling payload' }
+      }
+      const entries = Object.entries(payload.tooling.buffers)
+      if (entries.length > TOOLING_BUFFER_MAX_ENTRIES) {
+        return { success: false, error: 'Invalid tooling payload' }
+      }
+      for (const [key, value] of entries) {
+        if (
+          typeof value !== 'string' ||
+          key.length === 0 ||
+          key.length > TOOLING_BUFFER_KEY_MAX_CHARS
+        ) {
+          return { success: false, error: 'Invalid tooling payload' }
         }
-        const entries = Object.entries(payload.runHelp.buffers)
-        if (entries.length > RUN_HELP_BUFFER_MAX_ENTRIES) {
-          return { success: false, error: 'Invalid runHelp payload' }
-        }
-        for (const [key, value] of entries) {
-          if (
-            typeof value !== 'string' ||
-            key.length === 0 ||
-            key.length > RUN_HELP_BUFFER_KEY_MAX_CHARS
-          ) {
-            return { success: false, error: 'Invalid runHelp payload' }
-          }
-          // An oversized draft degrades that file's reads to disk instead
-          // of bricking the whole pass.
-          if (value.length > RUN_HELP_BUFFER_MAX_CHARS) continue
+        // An oversized draft degrades that file's reads to disk instead
+        // of bricking the whole pass; a key the workspace guard refuses
+        // degrades just that file too (the draft survives on the
+        // renderer side).
+        if (value.length > TOOLING_BUFFER_MAX_CHARS) continue
+        try {
           buffers.set(canonicalWorkspaceRel(chatDir, key), value)
+        } catch {
+          continue
         }
       }
-      runHelp = { chatId, chatDir, buffers }
-    } catch (error) {
-      return { success: false, error: (error as Error).message }
     }
+    tooling = { chatId, chatDir, buffers, budgets: toolingBudgets(budgetValues), turnUserText }
+  } catch (error) {
+    return { success: false, error: (error as Error).message }
   }
   if (activeChatStreams.has(requestId)) {
     return { success: false, error: 'Duplicate stream request id' }
   }
-  void runChatStream(event.sender, requestId, payload.body, runHelp)
+  void runChatStream(event.sender, requestId, payload.body, tooling)
   return { success: true }
 })
 
@@ -1501,8 +1609,8 @@ const PROC_TIMEOUT_MAX_SEC = 3600
 const PROC_SOURCE_MAX_LENGTH = 32
 const RUN_TAIL_MAX_CHARS = 8 * 1024
 
-// Last run per chat directory, teed off proc-start for the AI run-help
-// tools (get_run_output). Tails are capped; the map holds one record per
+// Last run per chat directory, teed off proc-start (and the tool `run`)
+// for get_run_output. Tails are capped; the map holds one record per
 // chat, so it cannot grow unbounded within a session.
 const lastRunByChat = new Map<string, LastRun>()
 
@@ -1585,6 +1693,27 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
     }
     lastRunByChat.set(payload.chatId as string, runRecord)
 
+    // Output spool (design doc 2026-11-28 §4 get_run_output): the run's
+    // output is teed to a bounded temp file; when the total exceeds the
+    // named run-output budget the recording is kept in `.out/` and the
+    // journal record points at it — small runs never touch the service
+    // layer, large ones are not lost. The bound is the cap, so the temp
+    // file cannot fill the disk.
+    const budgetValues = resolveBudgets(loadSettings().budgets).values
+    const spoolCap = budgetValues['runMaxOutputBytes'] as number
+    const spoolPath = join(
+      app.getPath('temp'),
+      `kimi-dock-spool-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`
+    )
+    let spoolBytes = 0
+    let spoolTruncated = false
+    let spoolStream: fs.WriteStream | null = null
+    try {
+      spoolStream = fs.createWriteStream(spoolPath, { flags: 'w' })
+    } catch {
+      spoolStream = null // spool is best-effort; tails still work
+    }
+
     const id = startProcess({
       command: payload.command,
       cwd,
@@ -1596,6 +1725,11 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
         } else {
           runRecord.stderrTail = appendTail(runRecord.stderrTail, data)
         }
+        if (spoolStream && !spoolTruncated) {
+          spoolBytes += Buffer.byteLength(data, 'utf8')
+          if (spoolBytes > spoolCap) spoolTruncated = true
+          else spoolStream.write(data)
+        }
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('proc-output', { id, stream, data })
         }
@@ -1604,6 +1738,29 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
         runRecord.exitCode = code
         runRecord.signal = signal
         runRecord.endedAt = Date.now()
+        if (spoolStream) {
+          spoolStream.end(() => {
+            if (spoolTruncated) {
+              try {
+                const full = fs.readFileSync(spoolPath, 'utf8')
+                const offloaded = offloadToOut(chatDir, full, {
+                  outMaxFiles: budgetValues['outMaxFiles'] as number,
+                  outMaxMB: budgetValues['outMaxMB'] as number,
+                  outTTLDays: budgetValues['outTTLDays'] as number,
+                  youngFileProtectionMinutes: budgetValues['youngFileProtectionMinutes'] as number
+                })
+                runRecord.outputPointer = offloaded.pointer
+              } catch {
+                // the spool is best-effort; the journal tails still answer
+              }
+            }
+            try {
+              fs.unlinkSync(spoolPath)
+            } catch {
+              // already gone
+            }
+          })
+        }
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('proc-exit', { id, code, signal })
         }

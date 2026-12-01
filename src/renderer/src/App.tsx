@@ -76,6 +76,8 @@ function App(): React.JSX.Element {
   const [currentConversation, setCurrentConversation] = useState<Conversation | null>(null)
   const [isNetworkOffline, setIsNetworkOffline] = useState(!navigator.onLine)
   const [forceOffline, setForceOffline] = useState(false)
+  // Session-only offline view (the ✨ Ask AI flow): never persisted.
+  const [sessionOffline, setSessionOffline] = useState(false)
   // The forced-offline flag arrives asynchronously; consumers that must not
   // act on a not-yet-known flag (the lazy webview mount) wait for this.
   const [settingsLoaded, setSettingsLoaded] = useState(false)
@@ -102,7 +104,7 @@ function App(): React.JSX.Element {
 
   // Effective offline: network down, or the user forced offline mode
   // (title bar toggle / Settings → Advanced) — e.g. for debugging.
-  const isOffline = isNetworkOffline || forceOffline
+  const isOffline = isNetworkOffline || forceOffline || sessionOffline
 
   const checkSession = useCallback(async (): Promise<void> => {
     try {
@@ -251,71 +253,49 @@ function App(): React.JSX.Element {
     })
   }, [currentConversation])
 
-  // ✨ Ask AI (run panel): hand the trigger to the offline chat of the
-  // artifact's own conversation — or of a freshly minted one (Alt+click).
-  // The chat lives behind the offline view: when it is not visible
-  // (online and not forced), the persisted force-offline flag flips on
-  // through the same settings path as the title-bar toggle — the badge
-  // shows the state and one click flips back.
-  const [runHelpTrigger, setRunHelpTrigger] = useState<{
-    targetChatId: string | null
-    toolsChatId: string
-    text: string
+  // ✨ Ask AI (run panel): a pure composer prefill (design doc 2026-11-28
+  // §6) — no auto-send, no message markers, and NO persisted-settings
+  // mutation: when the chat surface is not visible (online and not forced),
+  // a session-only offline view carries it. The persisted force-offline
+  // toggle stays the only writer of the persisted flag.
+  const [askAiPrefill, setAskAiPrefill] = useState<{ text: string; nonce: number } | null>(null)
+  const askAiNonceRef = useRef(0)
+  const [editorOpenRequest, setEditorOpenRequest] = useState<{
+    chatId: string
+    path: string
+    nonce: number
   } | null>(null)
-  // Re-entry guard: a double-click must not append the trigger twice or
-  // mint two fresh chats. Cleared when the consume effect acknowledges.
+  // Re-entry guard: a double-click must not prefill twice. Cleared when the
+  // consume effect acknowledges.
   const askAiInFlightRef = useRef(false)
 
-  const handleAskAi = useCallback(
-    (input: { chatId: string; text: string; newChat: boolean }) => {
-      if (askAiInFlightRef.current) return
-      askAiInFlightRef.current = true
-      if (!isOffline) {
-        void (async () => {
-          try {
-            const settings = (await window.api?.getSettings?.()) || {}
-            if (!settings.forceOfflineMode) {
-              const result = await window.api?.saveSettings?.({
-                ...settings,
-                forceOfflineMode: true
-              })
-              // A failed flip leaves the chat hidden (the reply still lands
-              // in the conversation — the sidebar selection shows it).
-              if (!result?.success) {
-                console.error('[App] Failed to force offline for Ask AI:', result?.error)
-              }
-            }
-          } catch (error) {
-            console.error('[App] Failed to force offline for Ask AI:', error)
-          }
-        })()
+  // The chat header's rules control: show the editor on this chat and open
+  // `.rules.md` (the editor hides dot-entries from listings but reads them
+  // by direct path).
+  const handleOpenRules = useCallback((conversation: Conversation) => {
+    setEditorChatId(conversation.id)
+    setEditorMounted(true)
+    setSurface('editor')
+    setEditorOpenRequest({ chatId: conversation.id, path: '.rules.md', nonce: Date.now() })
+  }, [])
+
+  const handleAskAi = useCallback((input: { chatId: string; text: string }) => {
+    if (askAiInFlightRef.current) return
+    askAiInFlightRef.current = true
+    setSessionOffline(true)
+    void (async () => {
+      try {
+        const conversation = await offlineManager.getConversation(input.chatId)
+        // A missing record (e.g. a stale selection) still switches: the
+        // prefill lands in the composer of whatever chat the user picks.
+        setCurrentConversation(conversation ?? null)
+      } catch {
+        // the prefill still lands
       }
-      void (async () => {
-        // Select the target conversation BEFORE handing the trigger over:
-        // a stale post-append read would overwrite the consume effect's
-        // fresh activeConversation and hide the trigger until the reply.
-        if (input.newChat) {
-          setCurrentConversation(null)
-        } else {
-          try {
-            const conversation = await offlineManager.getConversation(input.chatId)
-            // No record (a dir adopted by the consume effect): clear the
-            // selection rather than highlight the wrong conversation.
-            setCurrentConversation(conversation ?? null)
-          } catch {
-            // The consume effect still appends to a fresh read of the id.
-          }
-        }
-        setSurface('chat')
-        setRunHelpTrigger({
-          targetChatId: input.newChat ? null : input.chatId,
-          toolsChatId: input.chatId,
-          text: input.text
-        })
-      })()
-    },
-    [isOffline]
-  )
+      setSurface('chat')
+      setAskAiPrefill({ text: input.text, nonce: ++askAiNonceRef.current })
+    })()
+  }, [])
 
   return (
     <ErrorBoundary>
@@ -358,17 +338,20 @@ function App(): React.JSX.Element {
               currentConversation={currentConversation}
               isOffline={isOffline}
               forceOffline={forceOffline}
+              sessionOffline={sessionOffline}
+              onExitSessionOffline={() => setSessionOffline(false)}
               hasSession={hasSession}
               settingsReady={settingsLoaded}
               onAuthRequired={() => setIsSettingsOpen(true)}
               onOpenArtifacts={handleOpenArtifacts}
               runSkillArmed={runSkillArmed}
               onDisarmRunSkill={() => setRunSkillArmed(false)}
-              runHelpTrigger={runHelpTrigger}
-              onRunHelpTriggerConsumed={() => {
+              askAiPrefill={askAiPrefill}
+              onAskAiPrefillConsumed={() => {
                 askAiInFlightRef.current = false
-                setRunHelpTrigger(null)
+                setAskAiPrefill(null)
               }}
+              onOpenRules={handleOpenRules}
             />
           </div>
 
@@ -392,6 +375,7 @@ function App(): React.JSX.Element {
                 onChatDeselected={() => setEditorChatId(null)}
                 hasSession={hasSession}
                 onAskAi={handleAskAi}
+                openRequest={editorOpenRequest}
               />
             </div>
           )}

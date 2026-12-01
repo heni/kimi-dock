@@ -5,6 +5,73 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.1] - 2026-11-30
+
+### Added
+
+- **Chat tooling — six tools on every offline chat** (design doc
+  2026-11-28 §4, capability derived from the chat↔directory binding): a
+  chat always has `read` (files with disk/buffer headers, directory
+  manifests, unsaved-buffer priority), `write` (full create/overwrite,
+  parent dirs on demand, refused on unsaved buffers, on `.snapshots/` and
+  `.out/` always, and on `.rules.md` unless the turn's user message names
+  the rules), `run` (P0: a deterministic command precheck — escapes,
+  download-pipe-execute, unbounded destructive deletes — plus a
+  bubblewrap jail with no network, a read-only system profile, a private
+  /tmp, output and duration caps; a missing sandbox is a safe refusal,
+  never an unjailed run), `get_run_output` (per-chat run journal with
+  `.out/` pointers for large outputs), `search` (regex with line numbers,
+  hidden classes skipped, capped results offloaded), and `tooling_rules()`
+  (the lazy skill). Oversized tool results offload to the hidden `.out/`
+  layer with a pointer and head/tail slices; the layer rotates by the
+  named disk budgets (TTL, file count, bytes, young-file protection).
+  The run console tees output to a bounded spool: small runs never touch
+  the disk, large ones land in `.out/` with a pointer.
+- **Persistent system layer + `.rules.md`** (design doc §5): a short
+  identity/boundary layer rides every offline request; `.rules.md` (when
+  it exists) is re-read from disk and appended per request, truncated to
+  the named `rulesMaxBytes` with a visible marker. The chat header shows
+  the tooling state: the capability line, the directory state (files /
+  empty / not yet created), and a rules chip that opens (or creates)
+  `.rules.md` in the editor.
+- **Interim context gate** (design doc 2026-11-29 §10 T1): the assembled
+  request is measured before dispatch; at ≥ `contextBudgetChars` the send
+  is refused with a named state and its paths (new chat, export, delete
+  messages). The chars-per-token estimate self-calibrates from API usage
+  (sliding average, clamped to [2; 8], kept in memory + userData — never
+  a budget override). The ordinary send path now enforces
+  `messageMaxChars` too (previously steering-only). Class-based assembly
+  eviction stays T2.
+- **Chat header visibility** for the tooling (design doc §6) and unit
+  tests for every tool and mechanism against real temporary directories
+  — including live bubblewrap confinement tests (no network, no host
+  paths, private /tmp, output cap, timeout) that run wherever the
+  sandbox is available.
+
+### Changed
+
+- **✨ Ask AI is a pure composer prefill** (design doc §6): the button
+  puts its question into the chat composer for the user to review and
+  send — no auto-send, no message markers. The persisted
+  `forceOfflineMode` setting is no longer mutated as a side effect:
+  from the online view the chat surface is shown via a session-only
+  offline state (explicit "Back to kimi.ai" action, the persisted
+  toggle untouched). Cross-chat targeting is out of the MVP (design doc
+  C.14): Alt+click is removed, the question always belongs to the
+  artifact's own chat.
+- **Tool iteration cap** comes from the `turnMaxIterations` budget
+  (registry) instead of a hard-coded constant.
+
+### Removed
+
+- **The run-help marker machinery**: `Message.runHelp`,
+  `runHelpPassInfo`, the sticky one-shot skill, and the five run-help
+  tools (`read_artifact`, `write_artifact`, `list_artifacts`,
+  `get_run_json`, and the old `get_run_output` shape) are replaced by
+  the six tools above; old records carry the dead field without effect.
+  The IPC payload is `tooling` now (`runHelp` retired); the
+  `run-help-artifact-written` event is `tooling-artifact-written`.
+
 ## [3.10.0] - 2026-11-30
 
 ### Added

@@ -64,6 +64,7 @@ export type ClassifiedStreamEvent =
   | { kind: 'reasoning' }
   | { kind: 'toolCalls'; calls: unknown[]; content?: string }
   | { kind: 'finish'; reason: string | null }
+  | { kind: 'usage'; promptTokens: number; completionTokens: number | null }
   | { kind: 'done' }
   | { kind: 'error'; message: string }
   | { kind: 'ignore' }
@@ -89,7 +90,18 @@ export function classifyStreamEvent(data: string): ClassifiedStreamEvent {
   }
 
   const choices = record.choices
-  if (!Array.isArray(choices) || choices.length === 0) return { kind: 'ignore' }
+  // Usage can ride its own chunk (no choices) — the calibration input for
+  // the context meter (design doc 2026-11-29 §4.1).
+  if (!Array.isArray(choices) || choices.length === 0) {
+    const usage = record.usage
+    if (usage !== null && typeof usage === 'object') {
+      const u = usage as Record<string, unknown>
+      const promptTokens = typeof u.prompt_tokens === 'number' ? u.prompt_tokens : 0
+      const completionTokens = typeof u.completion_tokens === 'number' ? u.completion_tokens : null
+      if (promptTokens > 0) return { kind: 'usage', promptTokens, completionTokens }
+    }
+    return { kind: 'ignore' }
+  }
   const choice = choices[0]
   if (choice === null || typeof choice !== 'object') return { kind: 'ignore' }
   const delta = ((choice as Record<string, unknown>).delta ?? {}) as Record<string, unknown>

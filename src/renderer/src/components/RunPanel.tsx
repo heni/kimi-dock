@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { buildFirstArtifactTrigger, buildRunHelpTrigger, selectRunHelpContext, RunExit } from '../utils/runHelp'
+import {
+  buildFirstArtifactTrigger,
+  buildAskAiTrigger,
+  selectAskAiContext,
+  RunExit
+} from '../utils/askAiTrigger'
 import { hasDraft } from '../utils/draftStore'
 
 type ResolvedRun = {
@@ -18,9 +23,9 @@ interface RunPanelProps {
   // EditorView's surface-level Ctrl+F5 fires whatever is registered here.
   registerRun?: (fn: (() => Promise<void>) | null) => void
   hasSession: boolean
-  // ✨ Ask AI: the trigger text plus whether to ask in a fresh chat
-  // (Alt+click) instead of the artifact's own chat.
-  onAskAi: (input: { text: string; newChat: boolean }) => void
+  // ✨ Ask AI: the question prefill, handed to the artifact's own chat
+  // (design doc C.14 — cross-chat targeting is out of the MVP).
+  onAskAi: (input: { text: string }) => void
 }
 
 interface OutputChunk {
@@ -236,21 +241,21 @@ export default function RunPanel({
 
   // ✨ Ask AI: diagnose the last run (or explain the program) in the chat;
   // with no file open yet it bootstraps the chat's first artifact — the
-  // tools create the directory on demand (3.9.4). Alt+click asks in a
-  // fresh chat instead of the artifact's own one.
-  const handleAskAi = (event: React.MouseEvent): void => {
+  // tools create the directory on demand. Pure prefill: the user reviews
+  // the question and sends it.
+  const handleAskAi = (): void => {
     if (!currentFile) {
-      onAskAi({ text: buildFirstArtifactTrigger(), newChat: event.altKey })
+      onAskAi({ text: buildFirstArtifactTrigger() })
       return
     }
     const useSpec = resolved && command.trim() === resolved.spec.command
     onAskAi({
-      text: buildRunHelpTrigger({
+      text: buildAskAiTrigger({
         file: currentFile,
         // The dirty flag tells the model up front that the buffer, not the
-        // disk, is the file's current truth (read_artifact returns it).
+        // disk, is the file's current truth (read returns it).
         fileDirty: hasDraft(chatId, currentFile),
-        ...selectRunHelpContext({
+        ...selectAskAiContext({
           // The ref, not the state: it is set before the save/start
           // round-trips, so a click in that window still sees the run.
           running: runningIdRef.current !== null,
@@ -261,8 +266,7 @@ export default function RunPanel({
           currentCommand: command.trim(),
           currentSource: useSpec ? resolved.source : 'free-form'
         })
-      }),
-      newChat: event.altKey
+      })
     })
   }
 
@@ -271,7 +275,7 @@ export default function RunPanel({
     ? 'Log in with your Kimi account (Settings → Kimi Account) to ask AI'
     : !currentFile
       ? 'Ask AI — it can create this chat’s first artifact (the directory appears on the first write)'
-      : 'Ask AI about this run in the chat (Alt+click: in a new chat)'
+      : 'Ask AI about this run in the chat'
 
   return (
     <div className="run-panel">
@@ -289,7 +293,9 @@ export default function RunPanel({
           onClick={handleAskAi}
           disabled={askDisabled}
           title={askTitle}
-          aria-label={!currentFile ? 'Ask AI — bootstrap this chat’s first artifact' : 'Ask AI about this run'}
+          aria-label={
+            !currentFile ? 'Ask AI — bootstrap this chat’s first artifact' : 'Ask AI about this run'
+          }
         >
           ✨ Ask AI
         </button>
