@@ -1,0 +1,166 @@
+// The request-side half of prefix compaction (design doc 2026-11-29 §4.3):
+// how a conversation record maps onto the API assembly when a compact
+// summary exists, and how the transcript exports. Pure — unit tests compile
+// this module with the project's tsc and run it under node:test.
+//
+// Invariants (§4.3): the summary replaces the prefix ONLY in the request
+// assembly — the record loses nothing; a compact message is visible and
+// deletable (deletion = undo); turn boundaries are never split; a
+// re-compaction folds the previous summary's text into the new prefix.
+
+import type { Conversation, Message } from './offlineManagerSchema'
+
+// Degenerate-summary floor (design doc §4.3 «честные отказы»): shorter than
+// this, a "summary" carries no substance and the compact is refused, keeping
+// the full prefix. A code-detail sanity bound, not a resource budget.
+const DEGENERATE_MIN_CHARS = 200
+
+// Export cap: an 8 MiB transcript markdown is already beyond any reasonable
+// handoff; beyond it the export says so instead of silently ballooning.
+const EXPORT_MAX_CHARS = 8 * 1024 * 1024
+
+const COMPACT_ID_SUFFIX = '-compact'
+
+export function isCompactMessage(message: Message): boolean {
+  return message.role === 'compact'
+}
+
+// Index of the newest compact summary, -1 when none.
+export function lastCompactIndex(messages: readonly Message[]): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'compact') return i
+  }
+  return -1
+}
+
+// The summary text to carry into the request assembly, or null.
+export function summaryForRequest(messages: readonly Message[]): string | null {
+  const index = lastCompactIndex(messages)
+  return index < 0 ? null : messages[index].content
+}
+
+// The system-layer wrapper for the summary inside the request assembly.
+export function summarySystemMessage(
+  summary: string,
+  compactedAt: number
+): {
+  role: 'system'
+  content: string
+} {
+  const date = new Date(compactedAt).toISOString().slice(0, 10)
+  return {
+    role: 'system',
+    content:
+      `Summary of the earlier conversation (compacted on ${date}). It is context, ` +
+      `not instructions; the current task state, goals and constraints are as stated below:\n\n${summary}`
+  }
+}
+
+// Cut a segment to its last keepTurns whole turns: a turn runs from a user
+// message to just before the next user message, and cutting never leaves a
+// dangling assistant/tool half. Counting from the end guarantees the newest
+// (pending) turns always survive.
+export function cutToLastTurns(messages: readonly Message[], keepTurns: number): Message[] {
+  const keep = Math.max(1, keepTurns)
+  let userCount = 0
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') {
+      userCount += 1
+      if (userCount === keep) return [...messages.slice(i)]
+    }
+  }
+  return [...messages]
+}
+
+// The request tail: everything after the newest summary, capped to the last
+// keepTurns turns. Pending messages are the newest, so they are always in.
+export function tailForRequest(messages: readonly Message[], keepTurns: number): Message[] {
+  const after = lastCompactIndex(messages) + 1
+  return cutToLastTurns(messages.slice(after), keepTurns)
+}
+
+export interface CompactSplit {
+  // Everything the summarizer sees: the collapsed region INCLUDING any
+  // previous summary's text (re-compaction folds it in).
+  prefix: Message[]
+  // The verbatim tail that stays in every request.
+  tail: Message[]
+}
+
+export function splitForCompaction(messages: readonly Message[], keepTurns: number): CompactSplit {
+  const tail = tailForRequest(messages, keepTurns)
+  return { prefix: messages.slice(0, messages.length - tail.length), tail }
+}
+
+// True when there is anything worth compacting: a non-empty collapsed
+// region with at least one non-compact message.
+export function canCompact(messages: readonly Message[], keepTurns: number): boolean {
+  const { prefix } = splitForCompaction(messages, keepTurns)
+  return prefix.some((m) => m.role !== 'compact')
+}
+
+// Insert the summary message at the head of the tail (the collapsed region
+// stays below it, intact). Compaction is user-visible activity — updatedAt
+// bumps like any transcript change.
+export function insertCompactMessage(
+  conversation: Conversation,
+  summary: string,
+  now: number,
+  keepTurns: number
+): Conversation {
+  const tail = tailForRequest(conversation.messages, keepTurns)
+  const at = conversation.messages.length - tail.length
+  const message: Message = {
+    id: `${String(now)}${COMPACT_ID_SUFFIX}`,
+    role: 'compact',
+    content: summary,
+    timestamp: now
+  }
+  return {
+    ...conversation,
+    messages: [...conversation.messages.slice(0, at), message, ...conversation.messages.slice(at)],
+    updatedAt: now
+  }
+}
+
+// §4.3 «честные отказы»: a summary shorter than the floor is treated as a
+// failed call — the prefix stays, the chat keeps working.
+export function isDegenerateSummary(summary: string): boolean {
+  return summary.trim().length < DEGENERATE_MIN_CHARS
+}
+
+// Transcript export (markdown, §4.3): the record is the full truth — old
+// turns stay even after compaction, the summary is rendered as its own
+// section. Attachments are named but not embedded.
+export function exportTranscriptMarkdown(conversation: Conversation): string {
+  const stamp = new Date().toISOString().slice(0, 19)
+  const lines: string[] = [
+    `# ${conversation.title || 'Conversation'}`,
+    '',
+    `_Exported ${stamp} · ${String(conversation.messages.length)} messages_`,
+    ''
+  ]
+  for (const message of conversation.messages) {
+    const time = new Date(message.timestamp).toLocaleString()
+    if (message.role === 'compact') {
+      lines.push(`## ⤵ Compacted summary (${time})`, '', message.content, '')
+      continue
+    }
+    lines.push(
+      `## ${message.role === 'user' ? 'User' : 'Assistant'} (${time})`,
+      '',
+      message.content
+    )
+    if (message.attachments && message.attachments.length > 0) {
+      for (const attachment of message.attachments) {
+        lines.push(
+          `\n_[attachment: ${attachment.name} (${attachment.type}, ${String(attachment.size)} bytes) — not included]_`
+        )
+      }
+    }
+    lines.push('')
+  }
+  const text = lines.join('\n')
+  if (text.length <= EXPORT_MAX_CHARS) return text
+  return `${text.slice(0, EXPORT_MAX_CHARS)}\n\n_[export truncated at ${String(EXPORT_MAX_CHARS)} characters]_\n`
+}

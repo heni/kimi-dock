@@ -14,7 +14,11 @@ export interface Attachment {
 
 export interface Message {
   id: string
-  role: 'user' | 'assistant'
+  // 'compact' marks a model-written prefix summary (design doc 2026-11-29
+  // §4.3): a visible, deletable transcript event. It never reaches the API
+  // (toApiMessages filters it; the request assembly uses it separately as
+  // a system message).
+  role: 'user' | 'assistant' | 'compact'
   content: string
   timestamp: number // Creation time, immutable
   attachments?: Attachment[]

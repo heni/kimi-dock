@@ -207,6 +207,19 @@ contextBridge.exposeInMainWorld('api', {
   toolingAnnounceChats: (ids: string[]): Promise<{ success: boolean; error?: string }> =>
     ipcRenderer.invoke('tooling-announce-chats', ids),
 
+  // Prefix compaction (design doc 2026-11-29 §4.3): the renderer sends the
+  // collapsed prefix, main makes one non-streaming summarizer call.
+  contextCompact: (payload: {
+    chatId: string
+    model: string
+    prefix: Array<{ role: string; content: string }>
+    manifest?: string
+  }): Promise<{ success: boolean; summary?: string; error?: string }> =>
+    ipcRenderer.invoke('context-compact', payload),
+  // Write to a path the user chose in the native save dialog.
+  exportFile: (path: string, content: string): Promise<{ success: boolean; error?: string }> =>
+    ipcRenderer.invoke('export-file', { path, content }),
+
   // Run console (tier 1): command resolution (built-in table + run.json) and
   // process lifecycle; output/exit arrive as events
   procResolve: (

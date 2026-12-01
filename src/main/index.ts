@@ -60,6 +60,12 @@ import { BUDGET_PARAMS, resolveBudgets, sanitizeBudgets, coerceBudgets } from '.
 import { createLogSink, LogSink } from './logSink'
 import { DiskWatchdog, DiskBudgetValues } from './diskWatchdog'
 import { createProcRegistry, ProcRegistry } from './procRegistry'
+import {
+  buildSummaryRequest,
+  extractSummary,
+  normalizePrefixForSummary,
+  prefixFitsBudget
+} from './contextCompact'
 import TOOLING_SKILL from '../../resources/skills/tooling/SKILL.md?raw'
 
 // Google login: GIS only falls back to its OAuth popup flow when FedCM is
@@ -1959,6 +1965,122 @@ ipcMain.handle('tooling-announce-chats', async (_, ids: unknown) => {
     // watchdog not constructible yet — the next announce lands
   }
   return { success: true }
+})
+
+// --- Prefix compaction (design doc 2026-11-29 §4.3; 3.10.3) -----------------
+// The renderer owns the record and sends the collapsed prefix; main makes
+// one non-streaming call on the same OAuth session. Failure and degenerate
+// summaries refuse honestly: the prefix stays, the chat keeps working.
+const COMPACT_MANIFEST_MAX_CHARS = 64 * 1024
+const EXPORT_FILE_MAX_BYTES = 64 * 1024 * 1024
+// A degenerate-summary floor in sync with the renderer-side check
+// (contextAssembly.isDegenerateSummary) — a shorter "summary" carries no
+// substance and the compact is refused.
+const COMPACT_DEGENERATE_MIN_CHARS = 200
+
+ipcMain.handle('context-compact', async (_, payload: unknown) => {
+  try {
+    if (!isRecord(payload)) throw new Error('Invalid payload')
+    if (typeof payload.chatId !== 'string' || payload.chatId.length === 0) {
+      throw new Error('Invalid chat id')
+    }
+    if (typeof payload.model !== 'string' || payload.model.length === 0) {
+      throw new Error('Invalid model')
+    }
+    if (!Array.isArray(payload.prefix) || payload.prefix.length === 0) {
+      throw new Error('Invalid prefix')
+    }
+    const prefix: Array<{ role: string; content: string }> = []
+    for (const raw of payload.prefix) {
+      if (
+        !isRecord(raw) ||
+        typeof raw.role !== 'string' ||
+        typeof raw.content !== 'string' ||
+        !['user', 'assistant', 'system', 'compact'].includes(raw.role)
+      ) {
+        throw new Error('Invalid prefix message')
+      }
+      prefix.push({ role: raw.role, content: raw.content })
+    }
+    let manifest: string | null = null
+    if (payload.manifest !== undefined) {
+      if (
+        typeof payload.manifest !== 'string' ||
+        payload.manifest.length > COMPACT_MANIFEST_MAX_CHARS
+      ) {
+        throw new Error('Invalid manifest')
+      }
+      manifest = payload.manifest
+    }
+    const budgetValues = resolveBudgets(loadSettings().budgets).values
+    const budgetChars = budgetValues['contextBudgetChars'] as number
+    const maxChars = budgetValues['contextSummaryMaxChars'] as number
+    const prefixChars = prefix.reduce((sum, m) => sum + m.content.length, 0)
+    if (!prefixFitsBudget(prefixChars, budgetChars)) {
+      throw new Error(
+        `The collapsed region (${String(prefixChars)} chars) exceeds the context budget it must fit — nothing to compact safely`
+      )
+    }
+    const request = buildSummaryRequest(normalizePrefixForSummary(prefix), manifest, maxChars)
+    const body = { model: payload.model, messages: request.messages, stream: false }
+
+    let accessToken = await ensureFreshAccessToken()
+    if (!accessToken) throw new Error('Not logged in to Kimi account')
+    const doFetch = (): Promise<Response> =>
+      fetch(`${CODING_API_BASE}/chat/completions`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body)
+      })
+    let response = await doFetch()
+    if (response.status === 401) {
+      await response.body?.cancel().catch(() => {})
+      accessToken = await forceRefreshAccessToken()
+      if (!accessToken) throw new Error('Session expired, please log in again')
+      response = await doFetch()
+    }
+    if (!response.ok) {
+      const data = (await response.json().catch(() => null)) as {
+        error?: { message?: string }
+      } | null
+      throw new Error(data?.error?.message || `HTTP ${response.status}`)
+    }
+    const summary = extractSummary(
+      await response.json(),
+      (s) => s.trim().length < COMPACT_DEGENERATE_MIN_CHARS
+    )
+    if (summary === null) {
+      throw new Error('The model returned an unusable summary — the prefix is kept; try again')
+    }
+    logService(
+      'compact',
+      `chat=${payload.chatId} prefixChars=${String(prefixChars)} summaryChars=${String(summary.length)}`
+    )
+    return { success: true, summary }
+  } catch (error) {
+    logService('compact', `refused/failed: ${(error as Error).message}`)
+    return { success: false, error: (error as Error).message }
+  }
+})
+
+// Export to a user-chosen path (native save dialog first). The dialog is
+// the authorization: any absolute path it returns is the user's choice.
+ipcMain.handle('export-file', async (_, payload: unknown) => {
+  try {
+    if (!isRecord(payload)) throw new Error('Invalid payload')
+    if (typeof payload.path !== 'string' || !isAbsolute(payload.path)) {
+      throw new Error('Invalid path')
+    }
+    if (typeof payload.content !== 'string') throw new Error('Invalid content')
+    if (Buffer.byteLength(payload.content, 'utf8') > EXPORT_FILE_MAX_BYTES) {
+      throw new Error('Content too large to export')
+    }
+    fs.writeFileSync(payload.path, payload.content, 'utf8')
+    logService('export', `wrote ${payload.path} (${String(payload.content.length)} chars)`)
+    return { success: true }
+  } catch (error) {
+    return { success: false, error: (error as Error).message }
+  }
 })
 
 // Resolve the command for a file: built-in table < run.json (free-form input

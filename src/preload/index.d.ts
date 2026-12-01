@@ -184,6 +184,15 @@ declare global {
       }>
       toolingAnnounceChats: (ids: string[]) => Promise<{ success: boolean; error?: string }>
 
+      // Prefix compaction (design doc 2026-11-29 §4.3)
+      contextCompact: (payload: {
+        chatId: string
+        model: string
+        prefix: Array<{ role: string; content: string }>
+        manifest?: string
+      }) => Promise<{ success: boolean; summary?: string; error?: string }>
+      exportFile: (path: string, content: string) => Promise<{ success: boolean; error?: string }>
+
       // Run console (tier 1)
       procResolve: (
         chatId: string,
