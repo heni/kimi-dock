@@ -73,7 +73,7 @@
   edits those files (CodeMirror, markdown preview with split, in-memory
   drafts), the chat picker lists every conversation — even ones without
   artifacts yet — and the header switches between them. The editor picks
-  up external changes to the open file (AI run-help writes, other tools)
+  up external changes to the open file (AI tooling writes, other tools)
   on surface activation and window focus — asks before touching an
   unsaved draft when the disk diverges from it, and never lets a save
   silently overwrite a newer disk version (a native Overwrite / Load /
@@ -81,16 +81,21 @@
 - **Run console** — run the current file (`/bin/bash -c`, streamed output,
   no stdin); the command resolves from a built-in table, overridable per
   chat via `run.json`, overridable ad hoc by editing the command line.
-- **✨ Ask AI** — one click asks the AI about the current file's last run
-  in the chat that owns the artifacts: the model gets the run's command,
-  exit code and output, reads the chat's files **as you see them** (your
-  unsaved editor drafts are what it reads, marked as such), and can write
-  the fix into the chat directory itself — writes are refused while the
-  file has unsaved changes, and every path is confined to the chat
-  directory by a symlink-aware check. Highlighted after a failed run;
-  Alt+click asks in a fresh conversation. In an empty chat the button
-  bootstraps the first artifact instead (the directory appears on the
-  first write).
+- **Chat tooling** — every offline chat has tools over its own directory
+  (no buttons to arm, no markers): `read` (files, manifests, unsaved
+  buffers marked as such), `write` (refused while a file has unsaved
+  changes; `.out/`, `.snapshots/` and unsolicited `.rules.md` writes are
+  always refused), `run` (sandboxed by bubblewrap: no network, no host
+  paths — the only writable places are the chat directory and a private
+  /tmp that dies with the run; output and duration caps),
+  `get_run_output`, `search`, and a lazy `tooling_rules()` skill.
+  Oversized results offload to the hidden `.out/` layer with a pointer.
+  `.rules.md` — the chat rules — rides the system layer on every request.
+- **✨ Ask AI** — one click prefills a question about the current file's
+  last run into the owning chat's composer (you review and send it). The
+  chat header shows the tooling state (directory state, rules chip); in
+  an empty chat the button bootstraps the first artifact instead (the
+  directory appears on the first write).
 
 ### Clipboard bridge
 

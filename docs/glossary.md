@@ -68,30 +68,41 @@ Rules:
   persisting only the completed reply. The model's `reasoning_content`
   is dropped in main (v1). _Not to be confused with:_ the webview
   surface's streaming — that is kimi.ai's own UI.
-- **AI run-help** (_run-help_) — the ✨ Ask AI feature line (design doc
-  2026-11-25; core 3.7.0, button 3.8.0, context+writes 3.9.0): run-console
-  diagnostics where the model answers with tool access to the chat
-  directory. Its main-side machinery is the **agent loop** (_tool loop_) —
-  the ≤6-iteration cycle of streamed requests with tools, dispatching
-  `role: tool` results between rounds (`src/main/runHelp.ts`) — and the
-  five **run-help tools** (`get_run_output`, `read_artifact`,
-  `write_artifact`, `list_artifacts`, `get_run_json`), every path confined
-  to the chat directory by the lexical workspace guard plus a
-  symlink-aware (realpath) check. `write_artifact` (3.9.0) overwrites or
-  creates whole files and is refused while the target has unsaved editor
-  changes. Since 3.9.0 every pass pushes the chat's **unsaved editor
-  buffers** to main (`runHelp.buffers` at stream-start), so
-  `read_artifact` returns the buffer — the user's current truth — marked
-  in a header line with source, byte size and mtime; and the run-help
-  skill rides every pass of a marked conversation (sticky, not one-shot),
-  carrying the freshness contract and the run.json schema. The button's
-  **trigger message** (_run-help trigger_) — the human-readable user
-  message that starts a run-help conversation pass
-  («Разберись с последним запуском…», built by
-  `src/renderer/src/utils/runHelp.ts`); it carries the
-  `Message.runHelp` marker that enables the tool loop for the whole
-  conversation and names the tools' chat directory (the LAST marker
-  wins when several accumulate).
+- **Chat tooling** (_тулинг чата_, до 3.10.1 — «AI run-help») —
+  способность оффлайн-чата, выводимая из привязки чат↔директория:
+  инструменты над `<workspaceRoot>/<chatId>/` есть у каждого оффлайн-чата
+  без маркеров и кнопок включения (3.10.1, пара §2/§4). Шесть
+  **инструментов тулинга**: `read` (файл с заголовком «диск/буфер», манифест
+  директории), `write` (полная перезапись; отказы: несохранённый буфер,
+  `.snapshots/` и `.out/` всегда, `.rules.md` только при явном упоминании
+  правил в сообщении, начавшем ход), `run` (P0: детерминированный
+  предчек команды плюс джейл bubblewrap — без сети, с ro-профилем
+  системы, приватным /tmp, капами вывода и времени; нет bwrap — безопасный
+  отказ), `get_run_output`, `search`, `tooling_rules()` (ленивый скилл).
+  Кап итераций петли — `turnMaxIterations` из реестра бюджетов. ✨ Ask AI —
+  чистое предзаполнение композера (не реплика, без мутации настроек;
+  сессионный показ офлайн-чата, cross-chat таргетинг выпилен — C.14).
+  _Synonyms:_ run-help, run-help tools — имена 3.6.0–3.10.0, механика
+  заменена. _Not to be confused with:_ run-панель (инструмент
+  пользователя; `run` — для собственных проверок модели).
+- **Постоянный слой** (_persistent layer_) — короткая системная
+  инструкция (идентичность + границы + untrusted-контент правило), ставится
+  renderer'ом каждый оффлайн-запрос; main дописывает `.rules.md` с диска на
+  каждый запрос (свежесть — механика, не память модели). Не эвиктируется
+  никогда (RC §4.1 A.1).
+- **Файл правил** — `.rules.md` в корне директории чата: инструкции
+  пользователя/проекта; скрытый артефакт; владелец — пользователь (чип в
+  шапке чата открывает/создаёт его в редакторе), модель меняет через
+  детерминированный гейт (см. `write`).
+- **Скрытые классы** (_hidden classes_) — служебные dot-записи
+  директории чата: `.rules.md`, `.tools/` (скрипты-помощники модели),
+  `.out/` (выгрузки), `.snapshots/` (откат — пока резерв; не
+  адресуется инструментами). Скрыты из панели и манифеста, адресуются по
+  имени; `.out/` читается по указателю.
+- **Выгрузка** (_offload_) — превышение лимита результата инструмента:
+  полное содержимое пишется в `.out/<дата>-<seq>.txt` (машинная запись,
+  ротация слоя по именованным бюджетам), модель получает заголовок,
+  начало/конец и указатель; продолжение — обычным `read` по указателю.
 - **userData** — Electron's per-app data directory (`~/.config/kimi-dock` on
   Linux). Holds `kimi-code.json` (OAuth session), `settings.json`,
   `window-state.json`. _Not to be confused with:_ the IndexedDB conversation
@@ -122,10 +133,10 @@ Rules:
   the dirty baseline. Session-scoped by design (hot-exit persistence is
   backlog); the app-exit dialog counts drafts via a main-process mirror.
   When the disk moves away from the open file's draft baseline (an AI
-  run-help write or an external change), the editor shows a **conflict
+  tooling write or an external change), the editor shows a **conflict
   banner** (3.9.1) — "Load disk version" / "Keep my draft" — instead of
   silently masking the disk; clean buffers simply reload on surface
-  activation, window focus and run-help writes
+  activation, window focus and tooling writes
   (`utils/editorSync.ts` decides). The **save-time guard** (3.9.2) closes
   the remaining hole: every save (single-file and Ctrl+K S) reads the
   disk first and reconciles through the same decision — a diverged,
@@ -158,7 +169,7 @@ Rules:
   вызова инструмента (3.10.0, RC §6.2, решение C.10 пары): всё пришедшее до
   одной границы **склейка**-блоком (≤1 вставка на границу; renderer мержит
   тексты в один блок, main мержит все блоки с прошлой границы в одну
-  вставку — `takeSteering` в `runHelpLoop`). Доставка фиксируется счётчиком
+  вставку — `takeSteering` в петле тулинга (toolAgentLoop)). Доставка фиксируется счётчиком
   **`steerConsumed`** в done-событии стрима (сколько блоков рендерера ход
   потребил); непотреблённые блоки возвращаются в очередь (`pending`) и
   уходят следующим ходом — для хода без инструментов ближайшая граница это
@@ -176,7 +187,7 @@ Rules:
   сохранение строгое), L2 — редактор «Resource Limits» в Settings →
   Advanced, рендерящийся из реестра через `get-budgets`. Пользовательских
   бюджетов на чат нет (одинаковые лимиты для всех чатов, RC §2).
-- **Resource control** (*контроль ресурсов*) — the offline-chat
+- **Resource control** (_контроль ресурсов_) — the offline-chat
   resource-envelope subsystem per design doc 2026-11-29 (pair to the
   tooling doc): three axes — КОНТЕКСТ (heuristic local token counter
   `chars/4` with API-usage autocalibration; class-based eviction of
@@ -221,6 +232,7 @@ the network bridge; the preload exposes a controlled API; the renderer owns
 UI and the conversation database. Cross-references follow this direction:
 renderer → preload → main. Code that moves data the other way (main →
 renderer beyond IPC events) is a design violation.
+
 - **AGENTS-md (отраслевое имя, намеренно искажено)** — в
   committed-материалах проекта имя convention-файла отрасли (аналог
   CLAUDE.md, шесть заглавных букв плюс расширение m-d) не пишется

@@ -75,13 +75,14 @@ declare global {
       importConversations: (data: any[]) => Promise<{ success: boolean; error?: string }>
 
       // Streaming chat completions (offline chat): main forces stream:true
-      // and forwards content deltas as kimi-api-stream-event messages.
-      // runHelp switches main to the tool-calling agent loop for that chat;
-      // buffers carries the chat's unsaved editor drafts for this pass.
+      // and forwards content deltas as kimi-api-stream-event messages. Every
+      // offline chat carries the six tools: tooling names the chat directory
+      // the tools are confined to and carries the chat's unsaved editor
+      // drafts for this pass.
       kimiApiStreamStart: (payload: {
         requestId: string
         body: Record<string, unknown>
-        runHelp?: { chatId: string; buffers?: Record<string, string> }
+        tooling: { chatId: string; buffers?: Record<string, string> }
       }) => Promise<{ success: boolean; error?: string; code?: string }>
       kimiApiStreamAbort: (requestId: string) => Promise<{ success: boolean; error?: string }>
       // Turn steering: one merged block of queued user messages, delivered at
@@ -104,8 +105,8 @@ declare global {
             | { requestId: string; type: 'error'; message: string }
         ) => void
       ) => () => void
-      // A run-help write_artifact landed on disk in a chat directory.
-      onRunHelpArtifactWritten: (
+      // A tooling write landed on disk in a chat directory.
+      onToolingArtifactWritten: (
         callback: (payload: { chatId: string; path: string }) => void
       ) => () => void
 

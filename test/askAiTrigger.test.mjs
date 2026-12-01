@@ -1,22 +1,22 @@
 /*
- * Unit tests for the AI run-help renderer helpers
- * (src/renderer/src/utils/runHelp.ts): the trigger builder, the run-context
+ * Unit tests for the AI Ask AI trigger helpers
+ * (src/renderer/src/utils/askAiTrigger.ts): the prefill builder, the run-context
  * selector and the unsaved-buffers push.
  * Run: npm run test:unit
  */
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  buildRunHelpTrigger,
-  selectRunHelpContext,
-  collectRunHelpBuffers,
-  RUN_HELP_BUFFER_MAX_ENTRIES,
-  RUN_HELP_BUFFER_MAX_CHARS
-} from '../.tmp/unit-build/renderer/src/utils/runHelp.js'
+  buildAskAiTrigger,
+  selectAskAiContext,
+  collectToolingBuffers,
+  TOOLING_BUFFER_MAX_ENTRIES,
+  TOOLING_BUFFER_MAX_CHARS
+} from '../.tmp/unit-build/renderer/src/utils/askAiTrigger.js'
 import { setDraft, clearAllDrafts } from '../.tmp/unit-build/renderer/src/utils/draftStore.js'
 
 test('a failed run asks to diagnose it, with the command and its source', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'src/test.go',
     command: 'go run src/test.go',
     source: 'builtin',
@@ -30,7 +30,7 @@ test('a failed run asks to diagnose it, with the command and its source', () => 
 })
 
 test('a killed run names the signal instead of an exit code', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'a.py',
     command: 'python a.py',
     source: 'free-form',
@@ -42,7 +42,7 @@ test('a killed run names the signal instead of an exit code', () => {
 })
 
 test('no run yet says so', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'main.go',
     command: 'go run main.go',
     source: 'run-json',
@@ -54,7 +54,7 @@ test('no run yet says so', () => {
 })
 
 test('a successful run asks to explain the program', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'src/test.go',
     command: 'go run src/test.go',
     source: 'builtin',
@@ -66,7 +66,7 @@ test('a successful run asks to explain the program', () => {
 })
 
 test('a long command is capped in the trigger', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'a.sh',
     command: `echo ${'x'.repeat(500)}`,
     source: 'free-form',
@@ -78,7 +78,7 @@ test('a long command is capped in the trigger', () => {
 })
 
 test('a run in flight says so instead of claiming no runs', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'a.py',
     command: 'python a.py',
     source: 'builtin',
@@ -91,7 +91,7 @@ test('a run in flight says so instead of claiming no runs', () => {
 })
 
 test('an exit code wins over the running flag (branch precedence)', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'a.py',
     command: 'python a.py',
     source: 'builtin',
@@ -103,7 +103,7 @@ test('an exit code wins over the running flag (branch precedence)', () => {
 })
 
 test('a dirty file adds the buffer notice to the trigger', () => {
-  const text = buildRunHelpTrigger({
+  const text = buildAskAiTrigger({
     file: 'src/test.go',
     command: 'go run src/test.go',
     source: 'builtin',
@@ -112,18 +112,18 @@ test('a dirty file adds the buffer notice to the trigger', () => {
     fileDirty: true
   })
   assert.match(text, /несохранённые изменения в редакторе/)
-  assert.match(text, /read_artifact вернёт актуальный буфер/)
+  assert.match(text, /read вернёт актуальный буфер/)
 })
 
 test('a clean file adds no buffer notice (both branches)', () => {
-  const failed = buildRunHelpTrigger({
+  const failed = buildAskAiTrigger({
     file: 'a.py',
     command: 'python a.py',
     source: 'builtin',
     exitCode: 1,
     signal: null
   })
-  const ok = buildRunHelpTrigger({
+  const ok = buildAskAiTrigger({
     file: 'a.py',
     command: 'python a.py',
     source: 'builtin',
@@ -135,38 +135,38 @@ test('a clean file adds no buffer notice (both branches)', () => {
   assert.doesNotMatch(ok, /несохранённые изменения/)
 })
 
-// --- collectRunHelpBuffers ---
+// --- collectToolingBuffers ---
 
-test('collectRunHelpBuffers returns only the chat’s own drafts', () => {
+test('collectToolingBuffers returns only the chat’s own drafts', () => {
   clearAllDrafts()
   setDraft('c1', 'src/a.go', 'package main // edited', 'package main')
   setDraft('c1', 'b.txt', 'draft b', 'disk b')
   setDraft('c2', 'other.txt', 'other chat', 'x')
-  assert.deepEqual(collectRunHelpBuffers('c1'), {
+  assert.deepEqual(collectToolingBuffers('c1'), {
     'src/a.go': 'package main // edited',
     'b.txt': 'draft b'
   })
   clearAllDrafts()
 })
 
-test('collectRunHelpBuffers skips drafts over the size cap', () => {
+test('collectToolingBuffers skips drafts over the size cap', () => {
   clearAllDrafts()
-  setDraft('c1', 'big.txt', 'x'.repeat(RUN_HELP_BUFFER_MAX_CHARS + 1), 'small')
+  setDraft('c1', 'big.txt', 'x'.repeat(TOOLING_BUFFER_MAX_CHARS + 1), 'small')
   setDraft('c1', 'ok.txt', 'fits', 'x')
-  assert.deepEqual(collectRunHelpBuffers('c1'), { 'ok.txt': 'fits' })
+  assert.deepEqual(collectToolingBuffers('c1'), { 'ok.txt': 'fits' })
   clearAllDrafts()
 })
 
-test('collectRunHelpBuffers caps the entry count', () => {
+test('collectToolingBuffers caps the entry count', () => {
   clearAllDrafts()
-  for (let i = 0; i < RUN_HELP_BUFFER_MAX_ENTRIES + 5; i++) {
+  for (let i = 0; i < TOOLING_BUFFER_MAX_ENTRIES + 5; i++) {
     setDraft('c1', `f${String(i).padStart(3, '0')}.txt`, `content ${i}`, '')
   }
-  assert.equal(Object.keys(collectRunHelpBuffers('c1')).length, RUN_HELP_BUFFER_MAX_ENTRIES)
+  assert.equal(Object.keys(collectToolingBuffers('c1')).length, TOOLING_BUFFER_MAX_ENTRIES)
   clearAllDrafts()
 })
 
-// --- selectRunHelpContext ---
+// --- selectAskAiContext ---
 
 const exit = (over = {}) => ({
   code: 1,
@@ -178,7 +178,7 @@ const exit = (over = {}) => ({
 })
 
 test('mid-run: the running command/source, no exit — whatever the previous run was', () => {
-  const ctx = selectRunHelpContext({
+  const ctx = selectAskAiContext({
     running: true,
     runningFile: 'a.py',
     runningCtx: { command: 'python edited.py', source: 'free-form' },
@@ -197,7 +197,7 @@ test('mid-run: the running command/source, no exit — whatever the previous run
 })
 
 test('exited: the run’s own command and source, not the current line', () => {
-  const ctx = selectRunHelpContext({
+  const ctx = selectAskAiContext({
     running: false,
     runningFile: null,
     runningCtx: { command: '', source: 'free-form' },
@@ -216,7 +216,7 @@ test('exited: the run’s own command and source, not the current line', () => {
 })
 
 test('no run for this file: the current line, no exit', () => {
-  const ctx = selectRunHelpContext({
+  const ctx = selectAskAiContext({
     running: false,
     runningFile: null,
     runningCtx: { command: '', source: 'free-form' },
@@ -235,7 +235,7 @@ test('no run for this file: the current line, no exit', () => {
 })
 
 test('a run in flight for ANOTHER file does not leak: this file’s exit is used', () => {
-  const ctx = selectRunHelpContext({
+  const ctx = selectAskAiContext({
     running: true,
     runningFile: 'other.py',
     runningCtx: { command: 'python other.py', source: 'builtin' },
@@ -251,4 +251,14 @@ test('a run in flight for ANOTHER file does not leak: this file’s exit is used
     signal: null,
     running: false
   })
+})
+
+// --- buildFirstArtifactTrigger ---
+
+test('the empty-chat prefill tells the model the directory appears on the first write', async () => {
+  const { buildFirstArtifactTrigger } =
+    await import('../.tmp/unit-build/renderer/src/utils/askAiTrigger.js')
+  const text = buildFirstArtifactTrigger()
+  assert.match(text, /write создаст директорию автоматически/)
+  assert.match(text, /read без аргументов/)
 })

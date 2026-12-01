@@ -56,10 +56,10 @@ export default function HelpModal({ isOpen, onClose }: HelpModalProps): React.JS
 
         <h2>Buttons worth knowing</h2>
         <p>
-          <strong>✨ Ask AI</strong> (run console) — asks the AI about the current file&apos;s last
-          run in this chat&apos;s conversation: the answer streams in with the run&apos;s command,
-          exit code and output already available to the model. Highlighted after a failed run.
-          Alt+click asks in a fresh conversation instead. Needs a logged-in Kimi account.
+          <strong>✨ Ask AI</strong> (run console) — prefills a question about the current
+          file&apos;s last run into this chat&apos;s composer: the chat&apos;s AI has tools over the
+          chat&apos;s own directory (reads, writes, sandboxed runs), so it can inspect the file and
+          the run itself. Highlighted after a failed run. Needs a logged-in Kimi account.
         </p>
         <p>
           <strong>AI: run.json</strong> (run console) — arms the run.json assistant: while armed,

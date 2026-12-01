@@ -29,9 +29,12 @@ interface EditorViewProps {
   onChatSelected?: (chatId: string) => void
   onChatDeselected?: () => void
   hasSession: boolean
-  // ✨ Ask AI in the run panel: App switches to the chat and enqueues the
-  // trigger. chatId here is the editor's chat (the tools' target).
-  onAskAi: (input: { chatId: string; text: string; newChat: boolean }) => void
+  // ✨ Ask AI in the run panel: App switches to the chat and prefills the
+  // composer. chatId here is the editor's chat (the tools' target).
+  onAskAi: (input: { chatId: string; text: string }) => void
+  // External open request (the chat header's rules control): switch to the
+  // chat and open the file. The nonce makes every click a fresh value.
+  openRequest?: { chatId: string; path: string; nonce: number } | null
 }
 
 interface ArtifactFile {
@@ -55,13 +58,14 @@ export default function EditorView({
   onChatSelected,
   onChatDeselected,
   hasSession,
-  onAskAi
+  onAskAi,
+  openRequest
 }: EditorViewProps): React.JSX.Element {
   const [activeChatId, setActiveChatId] = useState<string | null>(chatId)
   const [workspaceState, setWorkspaceState] = useState<'loading' | 'ready' | 'unset'>('loading')
-  const [chatDirs, setChatDirs] = useState<
-    Array<{ id: string; title: string; hasDir: boolean }>
-  >([])
+  const [chatDirs, setChatDirs] = useState<Array<{ id: string; title: string; hasDir: boolean }>>(
+    []
+  )
   const [files, setFiles] = useState<ArtifactFile[]>([])
   const [currentFile, setCurrentFile] = useState<string | null>(null)
   // Mirrors currentFile for post-await guards: a save that resolves after
@@ -79,7 +83,7 @@ export default function EditorView({
   }, [fileContent])
   const [savedContent, setSavedContent] = useState('')
   // Disk-divergence conflict: the open file has a draft AND the disk moved
-  // away from the draft's baseline (a run-help write or an external
+  // away from the draft's baseline (a tooling write or an external
   // change). The banner asks; silently picking a side would lose work.
   const [diskConflict, setDiskConflict] = useState<{
     path: string
@@ -116,9 +120,7 @@ export default function EditorView({
       setWorkspaceState('unset')
       return
     }
-    const dirNames = (result.entries ?? [])
-      .filter((e) => e.isDirectory)
-      .map((e) => e.name)
+    const dirNames = (result.entries ?? []).filter((e) => e.isDirectory).map((e) => e.name)
     let conversations: Array<{ id: string; title: string; updatedAt: number }> = []
     try {
       conversations = await offlineManager.getAllConversations()
@@ -214,7 +216,7 @@ export default function EditorView({
   )
 
   // Re-read the open file from disk and reconcile (decideExternalChange):
-  // an external change — a run-help write, another editor, git, the
+  // an external change — a tooling write, another editor, git, the
   // program itself — reloads the clean buffer, or asks via the conflict
   // banner when a draft diverges. The disk read is the only await, and the
   // draft lookup happens after it, so a keystroke during the read is
@@ -246,7 +248,7 @@ export default function EditorView({
 
   // External-change invalidation: the open buffer is a disk cache, so it
   // is re-read when the editor surface becomes visible and when the window
-  // regains focus (a run-help write lands while the user sits on the chat
+  // regains focus (a tooling write lands while the user sits on the chat
   // surface; vim/git/another editor strike while it is anywhere). The
   // artifact list refreshes alongside. Identical content is a no-op
   // (same-value state bails out), so an idle switch costs one small read.
@@ -259,12 +261,26 @@ export default function EditorView({
     return () => window.removeEventListener('focus', onFocus)
   }, [active, refreshFiles, revalidateOpenFile])
 
-  // AI run-help writes land on disk while the user sits on the chat
-  // surface: refresh the artifact list, and reconcile the open file
-  // through the same conflict-aware path (a draft no longer silently
-  // masks the AI's version — the banner asks).
+  // External open request (the chat header's rules control): adopt the chat
+  // and open the file. openFile resolves drafts first and falls back to the
+  // gateway read — `.rules.md` is reachable by direct path even though the
+  // artifact list hides dot-entries.
   useEffect(() => {
-    const off = window.api?.onRunHelpArtifactWritten?.((payload) => {
+    if (!openRequest) return
+    if (openRequest.chatId !== activeChatId) {
+      setActiveChatId(openRequest.chatId)
+      onChatSelected?.(openRequest.chatId)
+    }
+    void openFile(openRequest.path)
+    // Only the nonce matters: repeat clicks on the rules chip re-fire.
+  }, [openRequest?.nonce])
+
+  // Tooling writes land on disk while the user sits on the chat surface:
+  // refresh the artifact list, and reconcile the open file through the same
+  // conflict-aware path (a draft no longer silently masks the AI's version
+  // — the banner asks).
+  useEffect(() => {
+    const off = window.api?.onToolingArtifactWritten?.((payload) => {
       if (!activeChatId || payload.chatId !== activeChatId) return
       void refreshFiles()
       if (payload.path === currentFileRef.current) void revalidateOpenFile()
@@ -475,7 +491,7 @@ export default function EditorView({
 
   // Plain Ctrl+S saves the editor's current file from ANY surface — the
   // one deliberate exception to the rule that a CSS-hidden surface must
-  // not answer global keys: the run-help write refusal tells the user
+  // not answer global keys: the tooling write refusal tells the user
   // "save (Ctrl+S) and retry" while they sit on the chat surface, and a
   // dead key there bricks that loop. No conflicts: the chat composer
   // does not bind Ctrl+S, and a focused webview guest receives keys
@@ -627,9 +643,7 @@ export default function EditorView({
                   }}
                 >
                   <span className="chat-dir-title">{dir.title}</span>
-                  <span className="chat-dir-id">
-                    {dir.hasDir ? dir.id : 'no artifacts yet'}
-                  </span>
+                  <span className="chat-dir-id">{dir.hasDir ? dir.id : 'no artifacts yet'}</span>
                   {dirtyCount(dir.id) > 0 && (
                     <span className="dirty-dot" title={`${dirtyCount(dir.id)} unsaved draft(s)`}>
                       ●

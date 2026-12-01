@@ -7,14 +7,13 @@ import {
   mergeSteerContents,
   pendingUserMessages,
   revertToPending,
-  runHelpPassInfo,
   settleInterruptedTurn,
   settleTurnOutcome,
-  toApiMessages
+  toApiMessages,
+  TOOLING_SYSTEM_LAYER
 } from '../utils/chatFlow'
 import RUN_JSON_SKILL from '../../../../resources/skills/run-json/SKILL.md?raw'
-import RUN_HELP_SKILL from '../../../../resources/skills/run-help/SKILL.md?raw'
-import { collectRunHelpBuffers } from '../utils/runHelp'
+import { collectToolingBuffers } from '../utils/askAiTrigger'
 import LoadingSkeleton from './LoadingSkeleton'
 import { decideOnlineTransition } from '../utils/transition'
 import '../assets/KimiWebView.css'
@@ -43,31 +42,41 @@ interface KimiWebViewProps {
   currentConversation: Conversation | null
   isOffline: boolean
   forceOffline: boolean
+  // Session-only offline view (the ✨ Ask AI flow): shown without touching
+  // the persisted flag; the notice offers an explicit way back.
+  sessionOffline: boolean
+  onExitSessionOffline: () => void
   hasSession: boolean
   settingsReady: boolean
   onAuthRequired: () => void
   onOpenArtifacts: (conversation: Conversation) => void
   runSkillArmed: boolean
   onDisarmRunSkill: () => void
-  // ✨ Ask AI: a trigger to append and send. targetChatId null mints a
-  // fresh conversation; toolsChatId is the artifact's chat the run-help
-  // tools are confined to. Consumed exactly once (the callback clears it).
-  runHelpTrigger: { targetChatId: string | null; toolsChatId: string; text: string } | null
-  onRunHelpTriggerConsumed: () => void
+  // ✨ Ask AI: a PREFILL for the composer (design doc 2026-11-28 §6 — the
+  // action is a question prefill, not a sent user replica). The nonce makes
+  // every click a fresh value, so repeat clicks re-trigger the effect.
+  // Consumed exactly once (the callback clears it).
+  askAiPrefill: { text: string; nonce: number } | null
+  onAskAiPrefillConsumed: () => void
+  // The header's rules control: open `.rules.md` of this chat in the editor.
+  onOpenRules: (conversation: Conversation) => void
 }
 
 export default function KimiWebView({
   currentConversation,
   isOffline,
   forceOffline,
+  sessionOffline,
+  onExitSessionOffline,
   hasSession,
   settingsReady,
   onAuthRequired,
   onOpenArtifacts,
   runSkillArmed,
   onDisarmRunSkill,
-  runHelpTrigger,
-  onRunHelpTriggerConsumed
+  askAiPrefill,
+  onAskAiPrefillConsumed,
+  onOpenRules
 }: KimiWebViewProps): React.JSX.Element {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(
     navigator.onLine ? 'online' : 'offline'
@@ -83,9 +92,14 @@ export default function KimiWebView({
   // errors render only for the chat they belong to.
   const processingRef = useRef<Set<string>>(new Set())
   const [activePasses, setActivePasses] = useState<Set<string>>(new Set())
-  const [sendError, setSendError] = useState<{ convId: string | null; message: string } | null>(
-    null
-  )
+  const [sendError, setSendError] = useState<{
+    convId: string | null
+    message: string
+    // Transient failures set it: the queued messages retry on the next
+    // send. Named states (context full, over the per-message cap) do not —
+    // retrying unchanged just refuses again.
+    retryHint?: boolean
+  } | null>(null)
   // The per-chat stream runtime: the provisional bubble's text mirrors the
   // viewed chat's record here; streamVersion bumps on every stream event so
   // the render path re-reads the refs (deltas arrive outside React's render
@@ -144,6 +158,41 @@ export default function KimiWebView({
   const loadedOnceRef = useRef(false)
   const retryTimeoutRef = useRef<NodeJS.Timeout | null>(null)
   const inputRef = useRef<HTMLTextAreaElement | null>(null)
+  // Chat header state (design doc 2026-11-28 §6): the directory's state and
+  // the `.rules.md` indicator, read through the FS gateway for the viewed
+  // chat. Refreshed on conversation change and whenever a pass starts or
+  // ends (tooling writes land mid-turn).
+  const [dirState, setDirState] = useState<'missing' | 'empty' | 'files' | null>(null)
+  const [fileCount, setFileCount] = useState(0)
+  const [hasRules, setHasRules] = useState(false)
+  useEffect(() => {
+    const convId = activeConversation?.id
+    if (!convId) {
+      setDirState(null)
+      setHasRules(false)
+      return
+    }
+    let cancelled = false
+    void (async () => {
+      const [list, rules] = await Promise.all([
+        window.api?.fsListRecursive(convId),
+        window.api?.fsRead(`${convId}/.rules.md`)
+      ])
+      if (cancelled) return
+      if (list && !list.success) {
+        setDirState('missing')
+        setFileCount(0)
+      } else {
+        const count = list?.files?.length ?? 0
+        setDirState(count === 0 ? 'empty' : 'files')
+        setFileCount(count)
+      }
+      setHasRules(rules?.success === true)
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [activeConversation?.id, activePasses])
   const messagesRef = useRef<HTMLDivElement | null>(null)
   // Stick-to-bottom: new content auto-scrolls only while the user is at the
   // bottom; someone scrolled up into history is never yanked down.
@@ -208,55 +257,31 @@ export default function KimiWebView({
     })()
   }, [])
 
-  // ✨ Ask AI: append the trigger and send it through the ordinary queue.
-  // The trigger carries the runHelp marker, which enables the tool loop
-  // for this conversation and names the tools' chat directory. Consumed
-  // exactly once — the callback clears the App-level state up front, so a
-  // re-render cannot append the same trigger twice.
+  // ✨ Ask AI: a pure composer prefill (design doc 2026-11-28 §6). The user
+  // reviews the text and sends it like any message — no auto-send, no
+  // markers. Consumed exactly once — the callback clears the App-level
+  // state up front, so a re-render cannot prefill twice.
   useEffect(() => {
-    if (!runHelpTrigger) return
-    onRunHelpTriggerConsumed()
-    void (async () => {
-      try {
-        const now = Date.now()
-        const next = await withRecordLock(async () => {
-          const stored = runHelpTrigger.targetChatId
-            ? await offlineManager.getConversation(runHelpTrigger.targetChatId)
-            : null
-          const base: Conversation = stored ?? {
-            // A chat dir without a conversation record (deleted record,
-            // external dir) adopts the dir's id, keeping the
-            // conversation↔directory invariant.
-            id: runHelpTrigger.targetChatId ?? now.toString(),
-            title: '',
-            messages: [],
-            createdAt: now,
-            updatedAt: now,
-            isOffline: true
-          }
-          const updated = appendUserMessage(base, {
-            id: now.toString(),
-            content: runHelpTrigger.text,
-            now,
-            runHelp: { chatId: runHelpTrigger.toolsChatId }
-          })
-          await offlineManager.saveConversation(updated)
-          return updated
-        })
-        setActiveConversation(next)
-        setSendError(null)
-        void processQueue(next.id)
-      } catch (error) {
-        // The trigger is already consumed: a local failure must surface,
-        // not vanish (the typed text is lost, so say so plainly). convId
-        // null: the view may never have switched to the target chat.
-        setSendError({
-          convId: null,
-          message: `Could not save the Ask AI request locally: ${(error as Error).message}`
-        })
-      }
-    })()
-  }, [runHelpTrigger])
+    if (!askAiPrefill) return
+    onAskAiPrefillConsumed()
+    setInputValue(askAiPrefill.text)
+    inputRef.current?.focus()
+  }, [askAiPrefill])
+
+  // The named per-message cap (budget registry), enforced on the ordinary
+  // send path too — not only on steering (the F07 closure from T1-1).
+  const messageMaxCharsRef = useRef(32 * 1024)
+  useEffect(() => {
+    void window.api
+      ?.getBudgets?.()
+      .then((budgets) => {
+        const value = budgets?.values?.messageMaxChars
+        if (typeof value === 'number' && Number.isFinite(value)) messageMaxCharsRef.current = value
+      })
+      .catch(() => {
+        // keep the default cap
+      })
+  }, [])
 
   // The armed run.json skill rides every request as a system message
   // (request-only, never persisted); the ref keeps the serial queue's
@@ -488,18 +513,19 @@ export default function KimiWebView({
           if (!model) {
             setSendError({
               convId: conversationId,
-              message: 'No model available. Please log in again.'
+              message: 'No model available. Please log in again.',
+              retryHint: true
             })
             failed = true
             break
           }
 
           const apiMessages = toApiMessages(current.messages)
-          // AI run-help: a conversation holding a trigger gets the tool loop
-          // AND the skill on every request — follow-ups keep tool access and
-          // the freshness rules (the API is stateless; the marker carries the
-          // tools' chat directory).
-          const { toolsChatId } = runHelpPassInfo(current.messages)
+          // Capability is derived (design doc 2026-11-28 §2): every offline
+          // chat carries the six tools over its own directory — no markers,
+          // no arming. The persistent layer (plus the optional armed run.json
+          // skill) rides as system messages; main appends `.rules.md` fresh
+          // from disk per request.
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
           const record = { requestId, text: '', started: false }
           streamsRef.current.set(conversationId, record)
@@ -525,16 +551,17 @@ export default function KimiWebView({
               body: {
                 model,
                 messages: [
-                  ...(toolsChatId ? [{ role: 'system', content: RUN_HELP_SKILL }] : []),
+                  { role: 'system', content: TOOLING_SYSTEM_LAYER },
                   ...(runSkillArmedRef.current
                     ? [{ role: 'system', content: RUN_JSON_SKILL }]
                     : []),
                   ...apiMessages
                 ]
               },
-              ...(toolsChatId
-                ? { runHelp: { chatId: toolsChatId, buffers: collectRunHelpBuffers(toolsChatId) } }
-                : {})
+              tooling: {
+                chatId: conversationId,
+                buffers: collectToolingBuffers(conversationId)
+              }
             })
           } catch (error) {
             // A start that throws must not orphan the parked waiter.
@@ -644,7 +671,11 @@ export default function KimiWebView({
               }
               clearTurnRefs()
             })
-            setSendError({ convId: conversationId, message: 'Unexpected API response' })
+            setSendError({
+              convId: conversationId,
+              message: 'Unexpected API response',
+              retryHint: true
+            })
             failed = true
             break
           }
@@ -690,7 +721,11 @@ export default function KimiWebView({
           setStreamVersion((v) => v + 1)
         }
       } catch (error) {
-        setSendError({ convId: conversationId, message: (error as Error).message })
+        setSendError({
+          convId: conversationId,
+          message: (error as Error).message,
+          retryHint: true
+        })
         failed = true
       } finally {
         processingRef.current.delete(conversationId)
@@ -854,6 +889,14 @@ export default function KimiWebView({
     const text = inputValue.trim()
     if (!text) return
 
+    if (text.length > messageMaxCharsRef.current) {
+      setSendError({
+        convId: activeConversation?.id ?? null,
+        message: `Message is too long (${text.length.toLocaleString('en-US')} chars, cap ${messageMaxCharsRef.current.toLocaleString('en-US')}) — split it into smaller messages.`
+      })
+      return
+    }
+
     if (!hasSession) {
       onAuthRequired()
       return
@@ -899,6 +942,37 @@ export default function KimiWebView({
     setActiveConversation(null)
     setInputValue('')
     setSendError(null)
+  }
+
+  // The header's rules control (design doc 2026-11-28 §6): a missing
+  // `.rules.md` gets a starter file first — the chat directory is created
+  // by this first write, by design — then the editor opens it. The
+  // existence check is a FRESH read at click time: the cached `hasRules`
+  // state only refreshes on conversation/pass changes, and the user may
+  // have created and edited the file in the editor since — writing the
+  // starter over their text would destroy work.
+  const handleOpenRules = (conversation: Conversation): void => {
+    void (async () => {
+      const existing = await window.api?.fsRead(`${conversation.id}/.rules.md`)
+      if (existing?.success) {
+        setHasRules(true)
+        onOpenRules(conversation)
+        return
+      }
+      const result = await window.api?.fsWrite(
+        `${conversation.id}/.rules.md`,
+        '# Chat rules\n\n<!-- What the AI should always know about this project. -->\n'
+      )
+      if (result && !result.success) {
+        setSendError({
+          convId: conversation.id,
+          message: `Could not create the rules file: ${result.error}`
+        })
+        return
+      }
+      setHasRules(true)
+      onOpenRules(conversation)
+    })()
   }
 
   // Copy the raw markdown source of an assistant answer through the
@@ -984,6 +1058,30 @@ export default function KimiWebView({
           <h2>{activeConversation?.title || 'New Conversation'}</h2>
           {allMessages.length > 0 && (
             <span className="message-count">{allMessages.length} messages</span>
+          )}
+          {activeConversation && dirState !== null && (
+            <div className="chat-capability" aria-label="chat tooling state">
+              <span
+                className="capability-line"
+                title="This chat's AI has tools over its own directory — reads, writes, sandboxed runs"
+              >
+                🛠 tools: this chat&apos;s directory
+              </span>
+              <span className="dir-state">
+                {dirState === 'missing' && '📂 no folder yet — created on first write'}
+                {dirState === 'empty' && '📁 empty'}
+                {dirState === 'files' && `📁 ${fileCount} file${fileCount === 1 ? '' : 's'}`}
+              </span>
+              <button
+                className={`rules-chip${hasRules ? ' present' : ''}`}
+                onClick={() => handleOpenRules(activeConversation)}
+                title={
+                  hasRules ? 'Open the chat rules (.rules.md)' : 'Create the chat rules (.rules.md)'
+                }
+              >
+                {hasRules ? 'rules ✓' : 'rules +'}
+              </button>
+            </div>
           )}
         </div>
         <div className="offline-badges">
@@ -1091,7 +1189,8 @@ export default function KimiWebView({
       {visibleSendError && (
         <div className="send-error">
           <span>
-            ⚠️ {visibleSendError.message} Queued messages retry on the next send or reconnect.
+            ⚠️ {visibleSendError.message}
+            {visibleSendError.retryHint && ' Queued messages retry on the next send or reconnect.'}
           </span>
           <button className="send-error-dismiss" onClick={() => setSendError(null)}>
             ×
@@ -1140,15 +1239,22 @@ export default function KimiWebView({
         <p>
           {forceOffline
             ? 'Offline mode is forced — flip the title bar toggle (or Settings → Advanced) to return to the webview. Messages are still saved locally.'
-            : hasSession
-              ? "You're in offline mode. Messages are saved locally and will persist."
-              : 'Log in with your Kimi account (Settings → Kimi Account) to enable chat functionality.'}
+            : sessionOffline
+              ? 'The offline chat is shown for this session (the ✨ Ask AI flow) — the persisted setting was not touched. Messages are saved locally.'
+              : hasSession
+                ? "You're in offline mode. Messages are saved locally and will persist."
+                : 'Log in with your Kimi account (Settings → Kimi Account) to enable chat functionality.'}
         </p>
         <div className="notice-actions">
           <button className="btn-secondary" onClick={handleNewConversation}>
             📝 New Chat
           </button>
-          {!forceOffline && (
+          {sessionOffline && !forceOffline && (
+            <button className="btn-primary" onClick={onExitSessionOffline}>
+              🌐 Back to kimi.ai
+            </button>
+          )}
+          {!forceOffline && !sessionOffline && (
             <button className="btn-primary" onClick={handleRetry}>
               🔄 Try Reconnecting
             </button>
