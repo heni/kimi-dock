@@ -184,6 +184,20 @@ try {
         throw new Error(`axis counters incomplete: ${JSON.stringify(counters)}`)
       }
       console.log('[e2e] Axis counters:', counters.texts.join(' | '))
+      // The compact button mirrors the same pure rule as the send path:
+      // visible iff the viewed chat holds more whole turns than the
+      // keep-window (transcriptWirePairsKeepTurns = 10).
+      const turnCount = await window.evaluate(
+        () => document.querySelectorAll('.message.user').length
+      )
+      const compactVisible = await window.isVisible('.compact-btn')
+      if (turnCount > 10 && !compactVisible) {
+        throw new Error(`compact button missing on a ${turnCount}-turn chat`)
+      }
+      if (turnCount <= 10 && compactVisible) {
+        throw new Error(`compact button visible on a ${turnCount}-turn chat`)
+      }
+      console.log(`[e2e] Compact button: ${compactVisible} on a ${turnCount}-turn chat`)
       await window.screenshot({ path: `${SHOTS}/03b-axis-counters.png` })
       // Close the sidebar through its overlay before the hit-tested click
       // on the counter; the settings modal must open above the chat.

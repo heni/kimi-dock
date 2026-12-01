@@ -45,8 +45,12 @@ export const TOOLING_SYSTEM_LAYER = [
 
 // The request body for the coding API: the full history, each message
 // exactly once. Roles/content only — the API needs no local fields.
+// 'compact' summary messages never ride the wire: the request assembly
+// carries their text separately as a system message (contextAssembly).
 export function toApiMessages(messages: Message[]): Array<{ role: string; content: string }> {
-  return messages.map((m) => ({ role: m.role, content: m.content }))
+  return messages
+    .filter((m) => m.role !== 'compact')
+    .map((m) => ({ role: m.role, content: m.content }))
 }
 
 // User messages still waiting for delivery, in conversation order.

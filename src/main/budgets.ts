@@ -187,6 +187,24 @@ export const BUDGET_PARAMS: readonly BudgetParam[] = [
     unit: ''
   },
   {
+    name: 'contextSummaryMaxChars',
+    axis: 'context',
+    kind: 'int',
+    def: 16 * KIB,
+    min: 2 * KIB,
+    max: 64 * KIB,
+    unit: 'chars'
+  },
+  {
+    name: 'contextAutoCompact',
+    axis: 'context',
+    kind: 'bool',
+    def: true,
+    min: 0,
+    max: 1,
+    unit: ''
+  },
+  {
     name: 'readMaxBytes',
     axis: 'context',
     kind: 'int',

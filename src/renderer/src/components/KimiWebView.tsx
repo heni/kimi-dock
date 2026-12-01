@@ -15,6 +15,18 @@ import {
 import RUN_JSON_SKILL from '../../../../resources/skills/run-json/SKILL.md?raw'
 import { collectToolingBuffers } from '../utils/askAiTrigger'
 import { countContextChars, estimateTokens } from '../utils/contextUsage'
+import {
+  canCompact as hasCompactiblePrefix,
+  exportTranscriptMarkdown,
+  insertCompactMessage,
+  lastCompactIndex,
+  removeCompactMessage,
+  splitForCompaction,
+  summaryForRequest,
+  summarySystemMessage,
+  tailBoundaryMatches,
+  tailForRequest
+} from '../utils/contextAssembly'
 import LoadingSkeleton from './LoadingSkeleton'
 import { decideOnlineTransition } from '../utils/transition'
 import '../assets/KimiWebView.css'
@@ -577,12 +589,13 @@ export default function KimiWebView({
             break
           }
 
-          const apiMessages = toApiMessages(current.messages)
           // Capability is derived (design doc 2026-11-28 §2): every offline
           // chat carries the six tools over its own directory — no markers,
           // no arming. The persistent layer (plus the optional armed run.json
           // skill) rides as system messages; main appends `.rules.md` fresh
-          // from disk per request.
+          // from disk per request. The history goes through the compaction
+          // assembly (§4.3): summary + the last K whole turns.
+          const assemblyMessages = buildAssembly(current.messages, runSkillArmedRef.current)
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
           const record = { requestId, text: '', started: false, toolCalls: 0 }
           streamsRef.current.set(conversationId, record)
@@ -607,13 +620,7 @@ export default function KimiWebView({
               requestId,
               body: {
                 model,
-                messages: [
-                  { role: 'system', content: TOOLING_SYSTEM_LAYER },
-                  ...(runSkillArmedRef.current
-                    ? [{ role: 'system', content: RUN_JSON_SKILL }]
-                    : []),
-                  ...apiMessages
-                ]
+                messages: assemblyMessages
               },
               tooling: {
                 chatId: conversationId,
@@ -1082,6 +1089,26 @@ export default function KimiWebView({
   // The persisted-record parts are memoized on the stored array's identity
   // (a full char/byte walk per render would jank during streaming); the
   // live stream's provisional text is added on top at render time.
+  //
+  // The request assembly (design doc 2026-11-29 §4.3): persistent layer +
+  // the compact summary as a system message + the last K whole turns —
+  // the counters and the send path share this builder, so the displayed
+  // «≈%» is the thinned assembly's, never the full record's.
+  const keepTurns = Number(budgetValues?.transcriptWirePairsKeepTurns ?? 10)
+  const buildAssembly = (
+    messages: import('../utils/offlineManagerSchema').Message[],
+    skillArmed: boolean
+  ): Array<{ role: string; content: string }> => {
+    const summary = summaryForRequest(messages)
+    const compactIdx = lastCompactIndex(messages)
+    const compactedAt = compactIdx >= 0 ? messages[compactIdx].timestamp : 0
+    return [
+      { role: 'system', content: TOOLING_SYSTEM_LAYER },
+      ...(summary !== null ? [summarySystemMessage(summary, compactedAt)] : []),
+      ...(skillArmed ? [{ role: 'system', content: RUN_JSON_SKILL }] : []),
+      ...toApiMessages(tailForRequest(messages, keepTurns))
+    ]
+  }
   const storedMessages = activeConversation?.messages
   const transcriptBytes = useMemo(
     () => (storedMessages ? JSON.stringify(storedMessages).length : 0),
@@ -1089,14 +1116,9 @@ export default function KimiWebView({
   )
   const baseContextChars = useMemo(
     () =>
-      (storedMessages
-        ? countContextChars([
-            { role: 'system', content: TOOLING_SYSTEM_LAYER },
-            ...(runSkillArmed ? [{ role: 'system', content: RUN_JSON_SKILL }] : []),
-            ...toApiMessages(storedMessages)
-          ])
-        : 0) + contextInfo.toolSchemasChars,
-    [storedMessages, runSkillArmed, contextInfo.toolSchemasChars]
+      (storedMessages ? countContextChars(buildAssembly(storedMessages, runSkillArmed)) : 0) +
+      contextInfo.toolSchemasChars,
+    [storedMessages, runSkillArmed, contextInfo.toolSchemasChars, keepTurns]
   )
   const MIB = 1024 * 1024
   const contextChars = baseContextChars + streamingText.length
@@ -1117,6 +1139,215 @@ export default function KimiWebView({
   const diskBand = diskRatio >= 1 ? 'over' : diskRatio >= diskWarnRatio ? 'warn' : 'ok'
   const bandClass = (band: 'ok' | 'warn' | 'over'): string =>
     band === 'over' ? ' over' : band === 'warn' ? ' warn' : ''
+
+  // --- Prefix compaction (design doc 2026-11-29 §4.3; 3.10.3) ---------------
+  // Manual button + a suggestion at ≥ contextWarnSoft + auto once per
+  // crossing of contextWarnHard (the named contextAutoCompact toggle). The
+  // summary replaces the prefix ONLY in the request assembly — the record
+  // keeps every turn, and deleting the compact message restores the full
+  // prefix (deletion is the undo).
+  const canCompactHere = storedMessages ? hasCompactiblePrefix(storedMessages, keepTurns) : false
+  const [compactConfirm, setCompactConfirm] = useState(false)
+  const compactInflightRef = useRef(false)
+  const autoCompactFiredRef = useRef<Set<string>>(new Set())
+  const [suggestionDismissed, setSuggestionDismissed] = useState<Set<string>>(new Set())
+
+  const buildChatManifest = async (convId: string): Promise<string | null> => {
+    try {
+      const list = await window.api?.fsListRecursive?.(convId)
+      if (!list?.success || !Array.isArray(list.files)) return null
+      const lines = list.files.slice(0, 50).map((f) => `${f.path} (${String(f.size)} bytes)`)
+      return lines.length > 0 ? lines.join('\n') : null
+    } catch {
+      return null
+    }
+  }
+
+  const exportTranscript = async (conversation: Conversation): Promise<boolean> => {
+    try {
+      const markdown = exportTranscriptMarkdown(conversation)
+      const picked = await window.api?.showSaveDialog?.({
+        defaultPath: `${(conversation.title || 'chat').replace(/[\\/:*?"<>|]/g, '_')}-transcript.md`,
+        filters: [{ name: 'Markdown', extensions: ['md'] }]
+      })
+      if (
+        !picked ||
+        picked.canceled ||
+        typeof picked.filePath !== 'string' ||
+        picked.filePath.length === 0
+      ) {
+        return false
+      }
+      const result = await window.api?.exportFile?.(picked.filePath, markdown)
+      if (!result?.success) {
+        setSendError({
+          convId: conversation.id,
+          message: `Export failed: ${result?.error ?? 'unknown error'}`
+        })
+        return false
+      }
+      return true
+    } catch (error) {
+      setSendError({
+        convId: conversation.id,
+        message: `Export failed: ${(error as Error).message}`
+      })
+      return false
+    }
+  }
+
+  const runCompact = useCallback(
+    async (withExport: boolean, auto = false): Promise<boolean> => {
+      const convId = activeConversation?.id
+      if (!convId || compactInflightRef.current) return false
+      // A turn in flight mutates the record (settle, steering) and its
+      // "current state" is provisional — compacting over it would summarize
+      // a moving target. The auto path skips silently and leaves the fired
+      // flag unset so the post-settle re-render re-evaluates; the manual
+      // path says why.
+      if (processingRef.current.has(convId) || streamsRef.current.has(convId)) {
+        if (!auto) {
+          setSendError({
+            convId,
+            message: 'Wait for the current turn to finish before compacting.'
+          })
+        }
+        return false
+      }
+      compactInflightRef.current = true
+      try {
+        const current = await offlineManager.getConversation(convId)
+        if (!current) return false
+        if (!hasCompactiblePrefix(current.messages, keepTurns)) return false
+        const status = await window.api?.oauthStatus?.()
+        const model = status?.selectedModel || status?.models?.[0]?.id
+        if (!model) {
+          setSendError({ convId, message: 'Log in to compact the context.', retryHint: true })
+          return false
+        }
+        const { prefix, tail } = splitForCompaction(current.messages, keepTurns)
+        // The optimistic boundary: the summarizer runs on a snapshot, and a
+        // message may land mid-call. The insert re-derives the tail from a
+        // FRESH record under the lock and refuses if the boundary moved —
+        // against a stale window the marker would land one turn earlier and
+        // a never-summarized turn would drop from every future assembly.
+        const boundary = { firstId: tail[0]?.id ?? null, length: tail.length }
+        const manifest = await buildChatManifest(convId)
+        const result = await window.api?.contextCompact?.({
+          chatId: convId,
+          model,
+          prefix: prefix.map((m) => ({ role: m.role, content: m.content })),
+          ...(manifest !== null ? { manifest } : {})
+        })
+        if (!result?.success || typeof result.summary !== 'string') {
+          setSendError({
+            convId,
+            message: result?.error ?? 'Compaction failed — the full prefix is kept.',
+            retryHint: true
+          })
+          return false
+        }
+        if (withExport) {
+          const exported = await exportTranscript(current)
+          if (!exported) return false // canceled or failed export — the prefix stays intact
+        }
+        const updated = await withRecordLock(
+          async (): Promise<Conversation | 'boundary-moved' | null> => {
+            const fresh = await offlineManager.getConversation(convId)
+            if (!fresh) return null
+            if (!tailBoundaryMatches(fresh.messages, keepTurns, boundary)) return 'boundary-moved'
+            const next = insertCompactMessage(
+              fresh,
+              result.summary as string,
+              Date.now(),
+              keepTurns
+            )
+            await offlineManager.saveConversation(next)
+            return next
+          }
+        )
+        if (updated === 'boundary-moved') {
+          setSendError({
+            convId,
+            message: 'The conversation changed while summarizing — try again.',
+            retryHint: true
+          })
+          return false
+        }
+        // Any successful compact counts against the once-per-crossing
+        // budget — a manual compact (or the delete-to-undo right after)
+        // must not re-arm the auto effect while the ratio stays ≥ hard.
+        if (updated !== null) autoCompactFiredRef.current.add(convId)
+        if (updated && conversationRef.current?.id === convId) {
+          setActiveConversation(updated)
+          setStreamVersion((v) => v + 1)
+        }
+        setCompactConfirm(false)
+        setSendError((prev) => (prev && prev.convId === convId ? null : prev))
+        return updated !== null
+      } finally {
+        compactInflightRef.current = false
+      }
+    },
+    [activeConversation?.id, keepTurns, withRecordLock]
+  )
+
+  // The compact marker's × (§4.3: deletion is the undo — requests return to
+  // the full prefix). A write control in the rules-chip family: the removal
+  // works off a FRESH read under the record lock, never off the rendered
+  // surface state, so it stays correct from any view of the chat.
+  const handleDeleteCompact = useCallback(
+    (messageId: string): void => {
+      const convId = activeConversation?.id
+      if (!convId) return
+      void (async () => {
+        const updated = await withRecordLock(async () => {
+          const fresh = await offlineManager.getConversation(convId)
+          if (!fresh) return null
+          const next = removeCompactMessage(fresh, messageId, Date.now())
+          if (next === fresh) return null // not a compact message — nothing to remove
+          await offlineManager.saveConversation(next)
+          return next
+        })
+        if (updated && conversationRef.current?.id === convId) {
+          setActiveConversation(updated)
+          setStreamVersion((v) => v + 1)
+        }
+      })()
+    },
+    [activeConversation?.id, withRecordLock]
+  )
+
+  // Auto-compact: once per crossing of the hard band; the fired flag is set
+  // by a successful run and resets when the thinned assembly drops back
+  // below the soft band. While a turn is in flight the record is a moving
+  // target — the pass is skipped WITHOUT the flag, and the post-settle
+  // re-render re-evaluates the crossing.
+  useEffect(() => {
+    const convId = activeConversation?.id
+    if (!convId) return
+    if (contextRatio < contextWarnSoft) autoCompactFiredRef.current.delete(convId)
+    if (contextRatio < contextWarnHard) return
+    if (budgetValues?.contextAutoCompact === false) return
+    if (autoCompactFiredRef.current.has(convId) || !canCompactHere) return
+    if (processingRef.current.has(convId) || streamsRef.current.has(convId)) return
+    void runCompact(false, true)
+  }, [
+    contextRatio,
+    contextWarnSoft,
+    contextWarnHard,
+    budgetValues,
+    canCompactHere,
+    activeConversation?.id,
+    runCompact
+  ])
+
+  const showCompactSuggestion =
+    activeConversation !== null &&
+    canCompactHere &&
+    contextRatio >= contextWarnSoft &&
+    contextRatio < contextWarnHard &&
+    !suggestionDismissed.has(activeConversation.id)
 
   // Opening a conversation — or returning to the offline view — lands on
   // the latest message and re-arms stick-to-bottom. Layout effect: scroll
@@ -1211,6 +1442,51 @@ export default function KimiWebView({
                   ⏳ {viewedStream?.toolCalls} call(s)
                 </span>
               )}
+              {canCompactHere && (
+                <button
+                  className="axis-counter compact-btn"
+                  onClick={() => setCompactConfirm((v) => !v)}
+                  title="Collapse the earlier turns into a model-written summary — the full transcript stays in the chat; delete the summary message to restore the full prefix in requests"
+                >
+                  ⇤ compact
+                </button>
+              )}
+              {compactConfirm && (
+                <span className="compact-confirm">
+                  <span className="compact-confirm-text">
+                    Collapse the earlier turns into a summary? The full text stays in the
+                    transcript.
+                  </span>
+                  <button className="btn-mini" onClick={() => void runCompact(true)}>
+                    Export, then collapse
+                  </button>
+                  <button className="btn-mini primary" onClick={() => void runCompact(false)}>
+                    Collapse
+                  </button>
+                  <button className="btn-mini" onClick={() => setCompactConfirm(false)}>
+                    ×
+                  </button>
+                </span>
+              )}
+            </div>
+          )}
+          {activeConversation && showCompactSuggestion && (
+            <div className="compact-suggestion">
+              <span>
+                Context ≈{String(Math.round(contextRatio * 100))}% — collapse the earlier turns to
+                keep the chat fast.
+              </span>
+              <button className="btn-mini primary" onClick={() => void runCompact(false)}>
+                Collapse
+              </button>
+              <button
+                className="btn-mini"
+                onClick={() =>
+                  setSuggestionDismissed((prev) => new Set(prev).add(activeConversation.id))
+                }
+              >
+                ×
+              </button>
             </div>
           )}
         </div>
@@ -1257,11 +1533,33 @@ export default function KimiWebView({
               key={msg.id}
               className={`message ${msg.role}`}
               role="article"
-              aria-label={msg.role === 'user' ? 'user message' : 'assistant message'}
+              aria-label={
+                msg.role === 'user'
+                  ? 'user message'
+                  : msg.role === 'compact'
+                    ? 'compacted summary'
+                    : 'assistant message'
+              }
             >
-              <div className="message-avatar">{msg.role === 'user' ? '👤' : '🤖'}</div>
+              <div className="message-avatar">
+                {msg.role === 'user' ? '👤' : msg.role === 'compact' ? '⤵' : '🤖'}
+              </div>
               <div className="message-content">
-                {msg.role === 'assistant' ? (
+                {msg.role === 'compact' && (
+                  <div className="compact-marker">
+                    Compacted summary — requests use this instead of the turns above; delete this
+                    message to restore the full prefix
+                    <button
+                      className="compact-delete"
+                      onClick={() => void handleDeleteCompact(msg.id)}
+                      title="Delete this summary — requests return to the full prefix"
+                      aria-label="Delete this summary — requests return to the full prefix"
+                    >
+                      ×
+                    </button>
+                  </div>
+                )}
+                {msg.role !== 'user' ? (
                   <ChatMarkdown content={msg.content} />
                 ) : (
                   <div className="message-text">{msg.content}</div>

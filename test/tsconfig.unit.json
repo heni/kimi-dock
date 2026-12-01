@@ -31,6 +31,8 @@
     "../src/main/budgets.ts",
     "../src/main/logSink.ts",
     "../src/main/diskWatchdog.ts",
-    "../src/main/procRegistry.ts"
+    "../src/main/procRegistry.ts",
+    "../src/main/contextCompact.ts",
+    "../src/renderer/src/utils/contextAssembly.ts"
   ]
 }
