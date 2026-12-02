@@ -76,11 +76,11 @@ export function cutToLastTurns(messages: readonly Message[], keepTurns: number):
   return [...messages]
 }
 
-// The request tail: everything after the newest summary, capped to the last
-// keepTurns turns. Pending messages are the newest, so they are always in.
-// This is the compaction keep-window — the assembly applies it only AFTER a
-// summary exists (see buildRequestAssembly); the compaction machinery
-// (split/insert/boundary) uses it to locate that window.
+// The compaction keep-window: the last keepTurns whole turns after the
+// newest summary. This is the FRESHNESS boundary for the summarizer — the
+// turns it stays verbatim instead of summarizing (split/insert/boundary
+// locate it). The request assembly does NOT use it: everything after the
+// summary rides verbatim (see buildRequestAssembly).
 export function tailForRequest(messages: readonly Message[], keepTurns: number): Message[] {
   const after = lastCompactIndex(messages) + 1
   return cutToLastTurns(messages.slice(after), keepTurns)
@@ -91,18 +91,23 @@ export function tailForRequest(messages: readonly Message[], keepTurns: number):
 // skill, and the history. Two regimes: BEFORE the first summary the history
 // goes in full (the §4.1 interim — the non-evictable core is user/assistant
 // messages; §4.1's fact-strings and class eviction are T2, not implemented);
-// AFTER a summary exists the assembly is the summary + the last keepTurns
-// whole turns, so the ≈% counter falls on compaction and the summary is what
-// carries the older turns' substance. The send path and the counter share
-// this builder — the displayed ratio is always the sent assembly's.
+// AFTER a summary exists the assembly is the summary + EVERYTHING after it,
+// uncapped — the field-consensus shape (Gemini /compress, Claude Code
+// /compact: the summary replaces the history, later turns ride verbatim).
+// The invariant: every turn is either folded into a summary or present
+// verbatim — a sliding K-window here would silently drop turns the
+// summarizer never saw (they were inside the freshness tail at compaction
+// time). Growth between compactions is bounded by the auto-compact trigger
+// and the refusal gate, not by dropping content. The send path and the
+// counter share this builder — the displayed ratio is the sent assembly's.
 export function buildRequestAssembly(
   messages: readonly Message[],
-  options: { systemLayer: string; runSkill: string | null; keepTurns: number }
+  options: { systemLayer: string; runSkill: string | null }
 ): Array<{ role: string; content: string }> {
   const summary = summaryForRequest(messages)
   const compactIndex = lastCompactIndex(messages)
   const compactedAt = compactIndex >= 0 ? messages[compactIndex].timestamp : 0
-  const history = summary !== null ? tailForRequest(messages, options.keepTurns) : [...messages]
+  const history = summary !== null ? messages.slice(compactIndex + 1) : [...messages]
   return [
     { role: 'system', content: options.systemLayer },
     ...(summary !== null ? [summarySystemMessage(summary, compactedAt)] : []),

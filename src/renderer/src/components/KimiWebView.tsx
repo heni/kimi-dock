@@ -591,7 +591,7 @@ export default function KimiWebView({
           // skill) rides as system messages; main appends `.rules.md` fresh
           // from disk per request. The history goes through the two-regime
           // assembly (§4.3): full history before the first summary, summary
-          // + the last K whole turns after it.
+          // + everything after it (uncapped) once one exists.
           const assemblyMessages = buildAssembly(current.messages, runSkillArmedRef.current)
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
           const record = { requestId, text: '', started: false, toolCalls: 0 }
@@ -1089,8 +1089,9 @@ export default function KimiWebView({
   //
   // The request assembly (design doc 2026-11-29 §4.3): built by the shared
   // pure builder — full history before the first summary (the §4.1 interim),
-  // summary + the last K whole turns after it. The counters and the send
-  // path share this builder, so the displayed «≈%» is the sent assembly's.
+  // summary + everything after it (uncapped) once one exists. The counters
+  // and the send path share this builder, so the displayed «≈%» is the sent
+  // assembly's.
   const keepTurns = Number(budgetValues?.transcriptWirePairsKeepTurns ?? 10)
   const buildAssembly = (
     messages: import('../utils/offlineManagerSchema').Message[],
@@ -1098,8 +1099,7 @@ export default function KimiWebView({
   ): Array<{ role: string; content: string }> =>
     buildRequestAssembly(messages, {
       systemLayer: TOOLING_SYSTEM_LAYER,
-      runSkill: skillArmed ? RUN_JSON_SKILL : null,
-      keepTurns
+      runSkill: skillArmed ? RUN_JSON_SKILL : null
     })
   const storedMessages = activeConversation?.messages
   const transcriptBytes = useMemo(
@@ -1110,7 +1110,7 @@ export default function KimiWebView({
     () =>
       (storedMessages ? countContextChars(buildAssembly(storedMessages, runSkillArmed)) : 0) +
       contextInfo.toolSchemasChars,
-    [storedMessages, runSkillArmed, contextInfo.toolSchemasChars, keepTurns]
+    [storedMessages, runSkillArmed, contextInfo.toolSchemasChars]
   )
   const MIB = 1024 * 1024
   const contextChars = baseContextChars + streamingText.length

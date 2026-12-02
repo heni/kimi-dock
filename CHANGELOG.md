@@ -5,6 +5,30 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.7] - 2026-12-02
+
+### Fixed
+
+- **No blind zone after compaction** (owner design review): the
+  post-summary assembly was `summary + last K turns` with a SLIDING
+  window, so turns that had been inside the freshness tail at compaction
+  time — never seen by the summarizer — silently fell out of every
+  request as K newer turns arrived. The assembly is now the
+  field-consensus shape (Gemini `/compress`, Claude Code `/compact`):
+  summary + EVERYTHING after it, uncapped. The invariant: every turn is
+  either folded into a summary or present verbatim; growth between
+  compactions is bounded by the auto-compact trigger and the refusal
+  gate, not by dropping content. K (`transcriptWirePairsKeepTurns`)
+  remains only as the freshness boundary at compaction time — the last K
+  turns are not summarized and stay verbatim (a deliberate deviation
+  from the field, which folds everything; a re-compaction folds them
+  into the next summary). Twelve new unit tests pin the invariant and
+  its edge cases (exact freshness boundary, turn never split, pending
+  message always in, re-compaction folding, deleting the newer of two
+  summaries, undo after new turns, keepTurns=1, compact-first record,
+  no compact role on the wire) — the three discriminating ones
+  RED-verified against the sliding-window formula.
+
 ## [3.10.6] - 2026-12-02
 
 ### Fixed
