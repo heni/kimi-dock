@@ -136,6 +136,37 @@
   border-style: dotted;
 }
 
+.compact-btn:disabled {
+  opacity: 0.75;
+  cursor: default;
+}
+
+/* In-flight status (ui-design.md §5: every async action acknowledges
+   itself) — the summarizer call is non-streaming and can run for tens of
+   seconds. */
+.compact-progress {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  color: #81c784;
+  font-size: 11px;
+}
+
+.compact-spinner {
+  width: 10px;
+  height: 10px;
+  border: 2px solid rgba(129, 199, 132, 0.3);
+  border-top-color: #81c784;
+  border-radius: 50%;
+  animation: compact-spin 0.8s linear infinite;
+}
+
+@keyframes compact-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 .compact-confirm {
   display: inline-flex;
   gap: 6px;
@@ -170,6 +201,11 @@
 .btn-mini:hover {
   border-color: #81c784;
   color: #fff;
+}
+
+.btn-mini:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 .compact-suggestion {
@@ -767,6 +803,10 @@
   }
 
   .typing-indicator span {
+    animation: none;
+  }
+
+  .compact-spinner {
     animation: none;
   }
 }

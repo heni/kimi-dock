@@ -1149,8 +1149,14 @@ export default function KimiWebView({
   const canCompactHere = storedMessages ? hasCompactiblePrefix(storedMessages, keepTurns) : false
   const [compactConfirm, setCompactConfirm] = useState(false)
   const compactInflightRef = useRef(false)
+  // The visible twin of the ref guard: the summarizer call is one
+  // non-streaming request that can run for tens of seconds, and §5 of
+  // ui-design.md forbids a silent async action. Keyed by chat id so a
+  // chat switch never shows another chat's progress.
+  const [compactInflightId, setCompactInflightId] = useState<string | null>(null)
   const autoCompactFiredRef = useRef<Set<string>>(new Set())
   const [suggestionDismissed, setSuggestionDismissed] = useState<Set<string>>(new Set())
+  const compactBusyHere = compactInflightId !== null && compactInflightId === activeConversation?.id
 
   const buildChatManifest = async (convId: string): Promise<string | null> => {
     try {
@@ -1199,7 +1205,20 @@ export default function KimiWebView({
   const runCompact = useCallback(
     async (withExport: boolean, auto = false): Promise<boolean> => {
       const convId = activeConversation?.id
-      if (!convId || compactInflightRef.current) return false
+      if (!convId) return false
+      // The inflight lock is global — one summarizer call at a time across
+      // all chats — but the busy indicator is per-chat, so a manual click on
+      // another chat is refused here and must say why; the auto path keeps
+      // skipping silently.
+      if (compactInflightRef.current) {
+        if (!auto) {
+          setSendError({
+            convId,
+            message: 'Another chat is being compacted — wait for it to finish.'
+          })
+        }
+        return false
+      }
       // A turn in flight mutates the record (settle, steering) and its
       // "current state" is provisional — compacting over it would summarize
       // a moving target. The auto path skips silently and leaves the fired
@@ -1215,6 +1234,7 @@ export default function KimiWebView({
         return false
       }
       compactInflightRef.current = true
+      setCompactInflightId(convId)
       try {
         const current = await offlineManager.getConversation(convId)
         if (!current) return false
@@ -1287,6 +1307,7 @@ export default function KimiWebView({
         return updated !== null
       } finally {
         compactInflightRef.current = false
+        setCompactInflightId(null)
       }
     },
     [activeConversation?.id, keepTurns, withRecordLock]
@@ -1378,6 +1399,16 @@ export default function KimiWebView({
     stickToBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 100
   }
 
+  // The busy live region (ui-design §9) is shared by the confirm strip and
+  // the header row: it renders in exactly one place while a compaction runs,
+  // so the auto and banner paths (strip closed) still announce themselves.
+  const compactProgressLine = compactBusyHere ? (
+    <span className="compact-progress" role="status">
+      <span className="compact-spinner" aria-hidden="true" />
+      Compacting the earlier turns — the model is writing the summary…
+    </span>
+  ) : null
+
   // Offline view
   const offlineView = showOfflineView ? (
     <div className="offline-chat-view">
@@ -1446,23 +1477,32 @@ export default function KimiWebView({
                 <button
                   className="axis-counter compact-btn"
                   onClick={() => setCompactConfirm((v) => !v)}
+                  disabled={compactBusyHere}
+                  aria-busy={compactBusyHere}
                   title="Compact the earlier turns into a model-written summary — the full transcript stays in the chat; delete the summary message to restore the full prefix in requests"
                 >
-                  ⇤ compact
+                  {compactBusyHere ? '⇤ compacting…' : '⇤ compact'}
                 </button>
               )}
+              {!compactConfirm && compactProgressLine}
               {compactConfirm && (
                 <span className="compact-confirm">
-                  <span className="compact-confirm-text">
-                    Compact the earlier turns into a summary? The full text stays in the
-                    transcript.
-                  </span>
-                  <button className="btn-mini" onClick={() => void runCompact(true)}>
-                    Export, then compact
-                  </button>
-                  <button className="btn-mini primary" onClick={() => void runCompact(false)}>
-                    Compact
-                  </button>
+                  {compactBusyHere ? (
+                    compactProgressLine
+                  ) : (
+                    <>
+                      <span className="compact-confirm-text">
+                        Compact the earlier turns into a summary? The full text stays in the
+                        transcript.
+                      </span>
+                      <button className="btn-mini" onClick={() => void runCompact(true)}>
+                        Export, then compact
+                      </button>
+                      <button className="btn-mini primary" onClick={() => void runCompact(false)}>
+                        Compact
+                      </button>
+                    </>
+                  )}
                   <button className="btn-mini" onClick={() => setCompactConfirm(false)}>
                     ×
                   </button>
@@ -1476,8 +1516,12 @@ export default function KimiWebView({
                 Context ≈{String(Math.round(contextRatio * 100))}% — compact the earlier turns to
                 keep the chat fast.
               </span>
-              <button className="btn-mini primary" onClick={() => void runCompact(false)}>
-                Compact
+              <button
+                className="btn-mini primary"
+                disabled={compactBusyHere}
+                onClick={() => void runCompact(false)}
+              >
+                {compactBusyHere ? 'Compacting…' : 'Compact'}
               </button>
               <button
                 className="btn-mini"

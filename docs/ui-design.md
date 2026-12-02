@@ -122,7 +122,8 @@ later save overwrites without re-asking (ignore-then-save).
 ## 8. Where this lives in the code
 
 - Composer, stick-to-bottom, typing indicator (`.typing-indicator`), the
-  streaming provisional bubble, and the send-error notice:
+  streaming provisional bubble, the send-error notice, and the compaction
+  progress indicator (`.compact-progress`, `.compact-spinner`):
   `src/renderer/src/components/KimiWebView.tsx`; SSE parsing and delta
   classification: `src/main/chatStream.ts`.
 - Message lifecycle (`seq`, `syncStatus`, `isUndelivered`):
