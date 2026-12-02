@@ -589,8 +589,9 @@ export default function KimiWebView({
           // chat carries the six tools over its own directory — no markers,
           // no arming. The persistent layer (plus the optional armed run.json
           // skill) rides as system messages; main appends `.rules.md` fresh
-          // from disk per request. The history goes through the compaction
-          // assembly (§4.3): summary + the last K whole turns.
+          // from disk per request. The history goes through the two-regime
+          // assembly (§4.3): full history before the first summary, summary
+          // + the last K whole turns after it.
           const assemblyMessages = buildAssembly(current.messages, runSkillArmedRef.current)
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
           const record = { requestId, text: '', started: false, toolCalls: 0 }

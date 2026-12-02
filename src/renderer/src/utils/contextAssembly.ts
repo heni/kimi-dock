@@ -9,6 +9,9 @@
 // re-compaction folds the previous summary's text into the new prefix.
 
 import type { Conversation, Message } from './offlineManagerSchema'
+// The .js extension is deliberate: the unit-test build runs the compiled
+// output under Node ESM, which requires explicit extensions (vite and tsc
+// resolve it to the .ts source).
 import { toApiMessages } from './chatFlow.js'
 
 // Degenerate-summary floor (design doc §4.3 «честные отказы»): shorter than
