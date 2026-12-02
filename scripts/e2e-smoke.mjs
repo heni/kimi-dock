@@ -1,34 +1,228 @@
 /*
  * E2E smoke test for Kimi Dock using Playwright's Electron API.
- * Verifies: window loads, title bar renders, OAuth session is picked up,
- * webview points at kimi.ai. Screenshots land in /tmp/kimi-desktop-e2e/.
  *
- * With a working AppArmor userns profile this runs WITH the Chromium
- * sandbox enabled; pass --no-sandbox to opt out.
+ * Two modes:
+ * - Hermetic (default): the app runs against a throwaway --user-data-dir
+ *   profile seeded by a fixture — settings, two offline chats (a 12-turn
+ *   one so the compact-button pin always runs, and a 2-turn one for the
+ *   negative pin) written by a throwaway seeder app, and a workspace with
+ *   an artifact directory. A token-less kimi-code.json keeps the profile
+ *   deterministically logged out (the legacy-userData migration imports a
+ *   session only when the file is absent). No live profile, no clash with
+ *   an installed running instance (the single-instance lock lives in
+ *   userData). Network steps (webview src, the online transition) probe
+ *   kimi.ai first and skip honestly when it is unreachable.
+ * - Live (--live): the developer's real profile — adds the OAuth steps
+ *   (session picked up, Settings → Kimi Account Connected) and exercises
+ *   whatever the profile happens to hold (the offline-chat and workspace
+ *   steps skip gracefully there). Mutates the live profile with
+ *   snapshot/restore, exactly the pre-fixture behavior.
+ *
+ * The suite runs the BUILT app (electron.launch args ['.'] →
+ * out/main/index.js): on a clean tree, `npm run build` first.
+ * Screenshots land in /tmp/kimi-desktop-e2e/. With a working AppArmor
+ * userns profile this runs WITH the Chromium sandbox enabled; pass
+ * --no-sandbox to opt out.
  */
 import { _electron as electron } from 'playwright'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 const SHOTS = '/tmp/kimi-desktop-e2e'
 fs.mkdirSync(SHOTS, { recursive: true })
 
 const noSandbox = process.argv.includes('--no-sandbox')
-const app = await electron.launch({
-  args: ['.'],
-  chromiumSandbox: !noSandbox
-})
+const live = process.argv.includes('--live')
 
+// --- Hermetic fixture -------------------------------------------------------
+// Two seeded conversations in the v3 stored form (isOffline/hasPending as
+// 1/0, per-message seq/syncStatus): the long one makes the compact-button
+// pin deterministic, the short one pins the negative branch. The long chat
+// has the newer updatedAt so the sidebar lists it first.
+const fixtureTurn = (base, i) => [
+  {
+    id: `u${base}-${i}`,
+    role: 'user',
+    content: `fixture question ${i}`,
+    timestamp: base + i * 2 - 1,
+    seq: i * 2 - 1,
+    syncStatus: 'synced'
+  },
+  {
+    id: `a${base}-${i}`,
+    role: 'assistant',
+    content: `fixture answer ${i}`,
+    timestamp: base + i * 2,
+    seq: i * 2,
+    syncStatus: 'synced'
+  }
+]
+const LONG_BASE = 1700001000000
+const SHORT_BASE = 1700000000000
+const FIXTURE_CONVERSATIONS = [
+  {
+    id: 'e2e-long-chat',
+    title: 'E2E Long Chat',
+    messages: Array.from({ length: 12 }, (_, k) => fixtureTurn(LONG_BASE, k + 1)).flat(),
+    createdAt: LONG_BASE,
+    updatedAt: LONG_BASE + 100,
+    isOffline: 1,
+    hasPending: 0,
+    lastSeq: 24
+  },
+  {
+    id: 'e2e-short-chat',
+    title: 'E2E Short Chat',
+    messages: [fixtureTurn(SHORT_BASE, 1), fixtureTurn(SHORT_BASE, 2)].flat(),
+    createdAt: SHORT_BASE,
+    updatedAt: SHORT_BASE + 100,
+    isOffline: 1,
+    hasPending: 0,
+    lastSeq: 4
+  }
+]
+
+// Minimal Electron app that writes the v3 database into the target
+// --user-data-dir and exits (the pattern of scripts/e2e-migration.mjs:
+// file:// pages share one origin, so the seeder's database is the one the
+// app opens). The page reports via its title; main maps it to the exit code.
+const SEEDER_MAIN = `const { app, BrowserWindow } = require('electron')
+app.whenReady().then(() => {
+  const win = new BrowserWindow({ show: false })
+  win.on('page-title-updated', (event, title) => {
+    if (title === 'seed-done' || title.startsWith('seed-error')) {
+      console.log('[seeder] ' + title)
+      setTimeout(() => app.exit(title === 'seed-done' ? 0 : 1), 100)
+    }
+  })
+  win.loadFile('seed.html')
+})
+setTimeout(() => {
+  console.log('[seeder] timeout waiting for the seed page')
+  app.exit(2)
+}, 20000)
+`
+const SEEDER_HTML = `<!doctype html>
+<meta charset="utf-8">
+<title>seeding</title>
+<script>
+  window.onerror = (event) => {
+    document.title = 'seed-error: ' + String(event)
+  }
+  ;(async () => {
+    const conversations = ${JSON.stringify(FIXTURE_CONVERSATIONS)}
+    const db = await new Promise((resolve, reject) => {
+      const open = indexedDB.open('KimiOfflineDB', 3)
+      open.onerror = () => reject(open.error)
+      open.onupgradeneeded = () => {
+        const store = open.result.createObjectStore('conversations', { keyPath: 'id' })
+        store.createIndex('updatedAt', 'updatedAt', { unique: false })
+        store.createIndex('isOffline', 'isOffline', { unique: false })
+        store.createIndex('hasPending', 'hasPending', { unique: false })
+      }
+      open.onsuccess = () => resolve(open.result)
+    })
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction('conversations', 'readwrite')
+      const store = tx.objectStore('conversations')
+      for (const conversation of conversations) store.put(conversation)
+      tx.oncomplete = resolve
+      tx.onerror = () => reject(tx.error)
+    })
+    db.close()
+    document.title = 'seed-done'
+  })().catch((error) => {
+    document.title = 'seed-error: ' + String(error)
+  })
+</script>
+`
+
+let fixtureDir = null
+let seederAppDir = null
 // Live-profile safety: the run presets forceOfflineMode=false when the
 // profile was saved forced (the webview steps need it), and step 8 presets
 // forceOfflineMode=true for the offline-boot relaunch. The original
 // settings file bytes are restored in the outermost finally, whatever
 // fails in between — a mid-run crash must not leave the profile altered.
+let app = null
 let app1Closed = false
 let settingsFile = null
 let originalSettingsRaw = null
 
+// Setup and both app launches live inside the try: the finally removes the
+// fixture/seeder dirs and closes whatever launched, on any failure path.
 try {
+  let launchArgs = ['.']
+  if (!live) {
+    fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-e2e-profile-'))
+    const workspaceDir = path.join(fixtureDir, 'workspace')
+    // The artifact directory belongs to the long chat (dir name = chat id),
+    // so the editor steps open a chat WITH artifacts deterministically; the
+    // short chat stays dir-less for the picker probe.
+    const artifactDir = path.join(workspaceDir, 'e2e-long-chat')
+    fs.mkdirSync(artifactDir, { recursive: true })
+    fs.writeFileSync(path.join(artifactDir, 'notes.md'), '# E2E fixture\n\nline one\nline two\n')
+    fs.writeFileSync(path.join(artifactDir, 'main.py'), 'print("e2e fixture")\n')
+    fs.writeFileSync(
+      path.join(fixtureDir, 'settings.json'),
+      JSON.stringify({ workspaceRoot: workspaceDir, forceOfflineMode: false }, null, 2)
+    )
+    // Token-less OAuth state: the legacy-userData migration imports
+    // kimi-code.json only when the target is absent, so seeding an empty
+    // one keeps the hermetic profile deterministically logged out even on
+    // a host whose legacy dir holds a session.
+    fs.writeFileSync(path.join(fixtureDir, 'kimi-code.json'), '{}')
+    seederAppDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-e2e-seeder-'))
+    fs.writeFileSync(path.join(seederAppDir, 'main.js'), SEEDER_MAIN)
+    fs.writeFileSync(path.join(seederAppDir, 'seed.html'), SEEDER_HTML)
+    fs.writeFileSync(
+      path.join(seederAppDir, 'package.json'),
+      JSON.stringify({ name: 'kimi-e2e-seeder', version: '0.0.0', main: 'main.js' })
+    )
+    const seeder = await electron.launch({
+      args: [seederAppDir, `--user-data-dir=${fixtureDir}`],
+      chromiumSandbox: !noSandbox
+    })
+    // The seeder exits itself once the seed page reports done — closing it
+    // early would kill the write mid-flight. On the timeout path close it
+    // first: a wedged seeder must not outlive the failed run.
+    const seederExit = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        seeder
+          .close()
+          .catch(() => {})
+          .finally(() => reject(new Error('seeder app did not exit in time')))
+      }, 30000)
+      seeder.process().on('exit', (code) => {
+        clearTimeout(timer)
+        resolve(code)
+      })
+    })
+    if (seederExit !== 0) throw new Error(`seeder app exited with code ${String(seederExit)}`)
+    launchArgs = ['.', `--user-data-dir=${fixtureDir}`]
+    console.log('[e2e] Hermetic profile seeded:', fixtureDir)
+  }
+
+  // The webview steps need kimi.ai reachable; the rest of the core runs
+  // without it. Both modes probe and skip the network steps honestly.
+  let networkOk = true
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), 4000)
+  try {
+    await fetch('https://www.kimi.ai', { redirect: 'manual', signal: controller.signal })
+  } catch {
+    networkOk = false
+  } finally {
+    clearTimeout(timer)
+  }
+  if (!networkOk) console.log('[e2e] kimi.ai unreachable — webview/online steps will skip')
+
+  app = await electron.launch({
+    args: launchArgs,
+    chromiumSandbox: !noSandbox
+  })
+
   const window = await app.firstWindow()
 
   // 1) App shell renders
@@ -52,29 +246,47 @@ try {
     console.log('[e2e] Profile had forceOfflineMode=true — preset to false for the run')
   }
 
-  // 2) OAuth session from userData (migrated from upstream ~/.config/kimi-desktop)
-  const oauth = await window.evaluate(() => window.api.oauthStatus())
-  console.log('[e2e] OAuth loggedIn:', oauth.loggedIn)
-  console.log('[e2e] Models:', oauth.models.length, '| selected:', oauth.selectedModel)
-  if (!oauth.loggedIn) throw new Error('Expected an active OAuth session')
+  // 2) OAuth session from userData — live mode only: the hermetic profile
+  // is deterministically logged out (the seeded token-less kimi-code.json
+  // blocks the legacy migration's import), and the core suite must not
+  // need a login.
+  if (live) {
+    const oauth = await window.evaluate(() => window.api.oauthStatus())
+    console.log('[e2e] OAuth loggedIn:', oauth.loggedIn)
+    console.log('[e2e] Models:', oauth.models.length, '| selected:', oauth.selectedModel)
+    if (!oauth.loggedIn) throw new Error('Expected an active OAuth session')
+  } else {
+    console.log('[e2e] OAuth steps: live mode only — skipped')
+  }
 
-  // 3) WebView is present and targets kimi.ai
-  const webviewSrc = await window.evaluate(() =>
-    document.querySelector('webview')?.getAttribute('src')
-  )
-  console.log('[e2e] WebView src:', webviewSrc)
-  if (webviewSrc !== 'https://www.kimi.ai') throw new Error(`Unexpected webview src: ${webviewSrc}`)
+  // 3) WebView is present and targets kimi.ai (needs the network: the app
+  // mounts the webview only when its connectivity check passes).
+  if (networkOk) {
+    const webviewSrc = await window.evaluate(() =>
+      document.querySelector('webview')?.getAttribute('src')
+    )
+    console.log('[e2e] WebView src:', webviewSrc)
+    if (webviewSrc !== 'https://www.kimi.ai')
+      throw new Error(`Unexpected webview src: ${webviewSrc}`)
+  } else {
+    console.log('[e2e] WebView src check skipped: kimi.ai unreachable')
+  }
 
   await window.screenshot({ path: `${SHOTS}/01-main.png` })
 
-  // 4) Open Settings → Kimi Account tab
-  await window.keyboard.press('Control+,')
-  await window.waitForSelector('.settings-modal', { timeout: 5000 })
-  await window.click('text=Kimi Account')
-  await window.waitForSelector('text=Connected', { timeout: 5000 })
-  const modelSelect = await window.isVisible('select.endpoint-select')
-  console.log('[e2e] Settings → Kimi Account: Connected, model selector visible:', modelSelect)
-  await window.screenshot({ path: `${SHOTS}/02-kimi-account.png` })
+  // 4) Open Settings → Kimi Account tab — live mode only (the hermetic
+  // profile has no account to show as Connected).
+  if (live) {
+    await window.keyboard.press('Control+,')
+    await window.waitForSelector('.settings-modal', { timeout: 5000 })
+    await window.click('text=Kimi Account')
+    await window.waitForSelector('text=Connected', { timeout: 5000 })
+    const modelSelect = await window.isVisible('select.endpoint-select')
+    console.log('[e2e] Settings → Kimi Account: Connected, model selector visible:', modelSelect)
+    await window.screenshot({ path: `${SHOTS}/02-kimi-account.png` })
+  } else {
+    console.log('[e2e] Settings → Kimi Account: live mode only — skipped')
+  }
 
   // 5) Clipboard bridge roundtrip: write + read back text, image and rich-text.
   // Side effect: clobbers the user's clipboard — snapshot and restore what
@@ -126,10 +338,12 @@ try {
   const prevSettings = await window.evaluate(() => window.api.getSettings())
   let restoreError = null
   try {
-    // Step 4 left the Settings modal open; its overlay would intercept the
-    // title-bar click.
-    await window.click('.settings-modal .close-btn')
-    await window.waitForSelector('.settings-modal', { state: 'detached', timeout: 5000 })
+    // Step 4 (live mode) left the Settings modal open; its overlay would
+    // intercept the title-bar click. Hermetic mode never opened it.
+    if (await window.isVisible('.settings-modal')) {
+      await window.click('.settings-modal .close-btn')
+      await window.waitForSelector('.settings-modal', { state: 'detached', timeout: 5000 })
+    }
 
     // Force a known starting state: on a machine where the developer
     // actually uses the toggle, the first click below must turn it ON, not
@@ -158,15 +372,21 @@ try {
     // 6b) The chat header's resource counters (3.10.2, RC §9): with a
     // conversation open, the offline header shows the three axis counters —
     // context "≈%", transcript "X / Y MB", service disk "X / 256 MB" — and
-    // a click lands in Settings → Advanced (Resource Limits). Needs an
-    // offline conversation in the profile; a bare profile skips gracefully.
+    // a click lands in Settings → Advanced (Resource Limits). Hermetic mode
+    // always has the seeded chats (a missing list is a failure); a live
+    // profile without offline conversations skips gracefully.
     // DOM clicks via evaluate: the sidebar overlay makes hit-tested clicks
     // position-sensitive, and event delivery is what the probe checks.
     await window.evaluate(() => document.querySelector('.menu-btn')?.click())
     await window.waitForSelector('.conversation-sidebar', { timeout: 5000 })
-    const hasConversation = await window.evaluate(
-      () => document.querySelector('.conversation-item') !== null
-    )
+    // The list fills asynchronously: wait it out in hermetic mode instead
+    // of sampling once — a slow load must not silently skip the pins.
+    const hasConversation = live
+      ? await window.evaluate(() => document.querySelector('.conversation-item') !== null)
+      : await window.waitForSelector('.conversation-item', { timeout: 5000 }).catch(() => null)
+    if (!live && !hasConversation) {
+      throw new Error('seeded conversations never appeared in the sidebar')
+    }
     if (hasConversation) {
       await window.evaluate(() =>
         document
@@ -213,6 +433,35 @@ try {
       console.log(
         `[e2e] Compact button: ${compactVisible} on a ${turnCount}-turn chat (${effectiveTurns} past the last marker)`
       )
+      if (!live) {
+        // The negative branch is deterministic in the fixture: the seeded
+        // 2-turn chat must NOT show the compact button. Selecting a chat
+        // closes the sidebar — reopen it before clicking the second item.
+        await window.evaluate(() => document.querySelector('.menu-btn')?.click())
+        await window.waitForSelector('.conversation-sidebar', { timeout: 5000 })
+        // Reopening re-runs the async load (the list empties to the
+        // spinner, then refills) — dispatch only once both seeded chats
+        // are back, or the click lands in the empty window and no-ops.
+        await window.waitForFunction(
+          () => document.querySelectorAll('.conversation-item').length >= 2,
+          undefined,
+          { timeout: 5000 }
+        )
+        await window.evaluate(() =>
+          document
+            .querySelectorAll('.conversation-item')[1]
+            ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+        )
+        await window.waitForFunction(
+          () => document.querySelectorAll('.message.user').length === 2,
+          undefined,
+          { timeout: 5000 }
+        )
+        if (await window.isVisible('.compact-btn')) {
+          throw new Error('compact button visible on the 2-turn fixture chat')
+        }
+        console.log('[e2e] Compact button hidden on the 2-turn fixture chat')
+      }
       await window.screenshot({ path: `${SHOTS}/03b-axis-counters.png` })
       // Close the sidebar through its overlay before the hit-tested click
       // on the counter; the settings modal must open above the chat.
@@ -231,11 +480,27 @@ try {
       await window.waitForSelector('.settings-modal', { state: 'detached', timeout: 5000 })
     } else {
       console.log('[e2e] Axis counters: no offline conversation in the profile — step skipped')
+      // The sidebar was opened above and the chat-dependent branch that
+      // closes it never ran — close it here, or its overlay intercepts
+      // every later hit-tested click.
+      await window.evaluate(() =>
+        document
+          .querySelector('.sidebar-overlay')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      )
+      await window.waitForSelector('.conversation-sidebar', { state: 'detached', timeout: 5000 })
     }
 
     await window.click('.force-offline-toggle')
-    await window.waitForSelector('webview.kimi-webview', { timeout: 5000 })
-    console.log('[e2e] Force offline: webview restored after clicking the toggle again')
+    if (networkOk) {
+      await window.waitForSelector('webview.kimi-webview', { timeout: 5000 })
+      console.log('[e2e] Force offline: webview restored after clicking the toggle again')
+    } else {
+      // Without the network the app's own connectivity check keeps it in
+      // the offline view — the honest post-unforce state here.
+      await window.waitForSelector('.offline-chat-view', { timeout: 5000 })
+      console.log('[e2e] Force offline: unforced, offline view kept (no network)')
+    }
   } finally {
     const restore = await window.evaluate((s) => window.api.saveSettings(s), prevSettings)
     if (!restore?.success) {
@@ -253,6 +518,21 @@ try {
   // choose-folder prompt, the chat picker, or the artifact list.
   await window.click('.editor-toggle')
   await window.waitForSelector('.editor-view', { timeout: 5000 })
+  if (!live) {
+    // Deterministic picker state: the editor restores the last-viewed chat
+    // (artifacts state); the picker probe below needs the chat list.
+    // DOM dispatch, not a hit-tested click: the sidebar is already visible
+    // during initWorkspace's 'loading', and the button can detach between
+    // the visibility sample and the click.
+    if (await window.isVisible('.editor-sidebar')) {
+      await window.evaluate(() =>
+        document
+          .querySelector('.editor-sidebar-chat')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      )
+      await window.waitForSelector('.chat-dir-list', { timeout: 5000 })
+    }
+  }
   const editorState = await window.evaluate(() => {
     if (document.querySelector('.editor-sidebar')) return 'artifacts'
     if (document.querySelector('.chat-dir-list')) return 'picker'
@@ -292,12 +572,23 @@ try {
         await window.click(`[data-chat-id="${dirlessId}"]`)
         await window.waitForSelector('.artifact-empty', { timeout: 5000 })
         // 3.9.4: ✨ Ask AI works with no file open — it bootstraps the
-        // first artifact (the tools create the directory on demand).
-        const askDisabled = await window.evaluate(() => {
+        // first artifact (the tools create the directory on demand). The
+        // button is enabled iff a session exists (disabled = !loggedIn):
+        // assert that consistency, not a fixed state — the hermetic
+        // profile is deterministically logged out, a live one logged in.
+        const { askDisabled, loggedIn } = await window.evaluate(async () => {
           const btn = document.querySelector('.run-ask-btn')
-          return btn instanceof HTMLButtonElement ? btn.disabled : null
+          const status = await window.api.oauthStatus()
+          return {
+            askDisabled: btn instanceof HTMLButtonElement ? btn.disabled : null,
+            loggedIn: status.loggedIn
+          }
         })
-        if (askDisabled !== false) throw new Error('Ask AI stays disabled in an empty chat')
+        if (askDisabled !== !loggedIn) {
+          throw new Error(
+            `Ask AI button state inconsistent: disabled=${String(askDisabled)}, loggedIn=${String(loggedIn)}`
+          )
+        }
         await window.click('button[title="New file"]')
         await window.fill('.new-file-row input', 'e2e-picker-probe.md')
         await window.keyboard.press('Enter')
@@ -306,6 +597,7 @@ try {
             [...document.querySelectorAll('.artifact-item')].some((el) =>
               el.textContent?.includes('e2e-picker-probe')
             ),
+          undefined,
           { timeout: 5000 }
         )
         if (!fs.existsSync(probeFile)) throw new Error('the probe file is not on disk')
@@ -324,6 +616,16 @@ try {
     } else {
       console.log('[e2e] Picker dir-less check skipped: none in this profile')
     }
+  } else if (!live) {
+    // The fixture guarantees the picker state and a workspace: reaching
+    // this branch is a regression, not a profile difference.
+    throw new Error(
+      `picker probe preconditions unmet: state=${editorState}, workspaceRoot=${String(workspaceRoot)}`
+    )
+  } else {
+    console.log(
+      `[e2e] Picker dir-less probe skipped: state=${editorState}, workspaceRoot=${Boolean(workspaceRoot)}`
+    )
   }
 
   // The ✨ Ask AI button lives in the run panel, which renders once a chat
@@ -334,7 +636,10 @@ try {
   const dirItem = firstChatDir ? await window.$(`[data-chat-id="${firstChatDir.name}"]`) : null
   const pickItem = dirItem ?? (await window.$('.chat-dir-item'))
   if (pickItem) {
-    await pickItem.click()
+    // DOM dispatch, not a hit-tested click: the picker renders no overlay
+    // to dodge — this is the uniform event-delivery idiom, with no
+    // hit-test dependency (same idiom as the 6b sidebar clicks).
+    await pickItem.evaluate((el) => el.dispatchEvent(new MouseEvent('click', { bubbles: true })))
     await window.waitForSelector('.run-ask-btn', { timeout: 5000 })
     console.log('[e2e] Ask AI button present in the run panel')
   } else {
@@ -635,10 +940,14 @@ try {
   }
 
   await window.click('.editor-toggle')
-  await window.waitForSelector('webview.kimi-webview', { timeout: 5000 })
+  if (networkOk) {
+    await window.waitForSelector('webview.kimi-webview', { timeout: 5000 })
+  } else {
+    await window.waitForSelector('.offline-chat-view', { timeout: 5000 })
+  }
   // Keep-mounted editor: it leaves the visible surface but stays in the DOM.
   await window.waitForSelector('.editor-view', { state: 'hidden', timeout: 5000 })
-  console.log('[e2e] Editor surface hidden, webview restored')
+  console.log('[e2e] Editor surface hidden, previous surface restored')
 
   await app.close()
   app1Closed = true
@@ -654,7 +963,7 @@ try {
     settingsFile,
     JSON.stringify({ ...savedSettings, forceOfflineMode: true }, null, 2)
   )
-  const app2 = await electron.launch({ args: ['.'], chromiumSandbox: !noSandbox })
+  const app2 = await electron.launch({ args: launchArgs, chromiumSandbox: !noSandbox })
   try {
     const window2 = await app2.firstWindow()
     await window2.waitForSelector('.offline-chat-view', { timeout: 15000 })
@@ -667,18 +976,22 @@ try {
     if (webviewCountBefore !== 0) {
       throw new Error(`Expected no webview before the transition, found ${webviewCountBefore}`)
     }
-    await window2.click('.force-offline-toggle')
-    await window2.waitForSelector('webview.kimi-webview', { timeout: 15000 })
-    await window2.waitForSelector('.loading-overlay', { state: 'detached', timeout: 30000 })
-    console.log('[e2e] Offline boot → online: webview loaded, loading overlay detached')
+    if (networkOk) {
+      await window2.click('.force-offline-toggle')
+      await window2.waitForSelector('webview.kimi-webview', { timeout: 15000 })
+      await window2.waitForSelector('.loading-overlay', { state: 'detached', timeout: 30000 })
+      console.log('[e2e] Offline boot → online: webview loaded, loading overlay detached')
+    } else {
+      console.log('[e2e] Offline boot → online transition skipped: kimi.ai unreachable')
+    }
   } finally {
     await app2.close()
   }
 
   console.log('[e2e] PASS')
 } finally {
-  if (!app1Closed) await app.close()
-  if (settingsFile) {
+  if (!app1Closed) await app?.close()
+  if (settingsFile && live) {
     if (originalSettingsRaw !== null) {
       fs.writeFileSync(settingsFile, originalSettingsRaw)
     } else {
@@ -687,4 +1000,7 @@ try {
       fs.rmSync(settingsFile, { force: true })
     }
   }
+  // The hermetic profile and the seeder app are throwaway by design.
+  if (fixtureDir) fs.rmSync(fixtureDir, { recursive: true, force: true })
+  if (seederAppDir) fs.rmSync(seederAppDir, { recursive: true, force: true })
 }
