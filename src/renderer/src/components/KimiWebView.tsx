@@ -19,6 +19,7 @@ import {
   canCompact as hasCompactiblePrefix,
   exportTranscriptMarkdown,
   insertCompactMessage,
+  lastCompactIndex,
   removeCompactMessage,
   splitForCompaction,
   tailBoundaryMatches
@@ -591,7 +592,7 @@ export default function KimiWebView({
           // skill) rides as system messages; main appends `.rules.md` fresh
           // from disk per request. The history goes through the two-regime
           // assembly (§4.3): full history before the first summary, summary
-          // + the last K whole turns after it.
+          // + everything after it (uncapped) once one exists.
           const assemblyMessages = buildAssembly(current.messages, runSkillArmedRef.current)
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
           const record = { requestId, text: '', started: false, toolCalls: 0 }
@@ -635,9 +636,21 @@ export default function KimiWebView({
             streamWaitersRef.current.delete(requestId)
             requestConvRef.current.delete(requestId)
             streamsRef.current.delete(conversationId)
+            // The 100%-gate refusal (classified by the code, never the
+            // text) lists generic remedies; when a collapsed region exists
+            // the in-app one is compaction — name it (main stays ignorant
+            // of compaction semantics, so the enrichment lives here).
+            const compactRemedy =
+              startResult?.code === 'context_exceeded' &&
+              hasCompactiblePrefix(
+                current.messages,
+                Number(budgetValues?.transcriptWirePairsKeepTurns ?? 10)
+              )
+                ? ' Or compact the earlier turns — the button by the context counter.'
+                : ''
             setSendError({
               convId: conversationId,
-              message: startResult?.error || 'Failed to start the request'
+              message: (startResult?.error || 'Failed to start the request') + compactRemedy
             })
             failed = true
             break
@@ -814,7 +827,7 @@ export default function KimiWebView({
         }
       }
     },
-    [pushSteering, withRecordLock]
+    [budgetValues, pushSteering, withRecordLock]
   )
 
   // Flush queued messages when the network (or the viewed conversation)
@@ -1089,8 +1102,9 @@ export default function KimiWebView({
   //
   // The request assembly (design doc 2026-11-29 §4.3): built by the shared
   // pure builder — full history before the first summary (the §4.1 interim),
-  // summary + the last K whole turns after it. The counters and the send
-  // path share this builder, so the displayed «≈%» is the sent assembly's.
+  // summary + everything after it (uncapped) once one exists. The counters
+  // and the send path share this builder, so the displayed «≈%» is the sent
+  // assembly's.
   const keepTurns = Number(budgetValues?.transcriptWirePairsKeepTurns ?? 10)
   const buildAssembly = (
     messages: import('../utils/offlineManagerSchema').Message[],
@@ -1098,8 +1112,7 @@ export default function KimiWebView({
   ): Array<{ role: string; content: string }> =>
     buildRequestAssembly(messages, {
       systemLayer: TOOLING_SYSTEM_LAYER,
-      runSkill: skillArmed ? RUN_JSON_SKILL : null,
-      keepTurns
+      runSkill: skillArmed ? RUN_JSON_SKILL : null
     })
   const storedMessages = activeConversation?.messages
   const transcriptBytes = useMemo(
@@ -1110,7 +1123,7 @@ export default function KimiWebView({
     () =>
       (storedMessages ? countContextChars(buildAssembly(storedMessages, runSkillArmed)) : 0) +
       contextInfo.toolSchemasChars,
-    [storedMessages, runSkillArmed, contextInfo.toolSchemasChars, keepTurns]
+    [storedMessages, runSkillArmed, contextInfo.toolSchemasChars]
   )
   const MIB = 1024 * 1024
   const contextChars = baseContextChars + streamingText.length
@@ -1243,7 +1256,14 @@ export default function KimiWebView({
         // FRESH record under the lock and refuses if the boundary moved —
         // against a stale window the marker would land one turn earlier and
         // a never-summarized turn would drop from every future assembly.
-        const boundary = { firstId: tail[0]?.id ?? null, length: tail.length }
+        // The marker id pins the regime too: deleting the newest summary
+        // mid-call (the undo) must refuse the insert, not re-fold the turns
+        // the user just restored.
+        const boundary = {
+          firstId: tail[0]?.id ?? null,
+          length: tail.length,
+          markerId: current.messages[lastCompactIndex(current.messages)]?.id ?? null
+        }
         const manifest = await buildChatManifest(convId)
         const result = await window.api?.contextCompact?.({
           chatId: convId,
