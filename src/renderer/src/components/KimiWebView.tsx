@@ -9,23 +9,19 @@ import {
   revertToPending,
   settleInterruptedTurn,
   settleTurnOutcome,
-  toApiMessages,
   TOOLING_SYSTEM_LAYER
 } from '../utils/chatFlow'
 import RUN_JSON_SKILL from '../../../../resources/skills/run-json/SKILL.md?raw'
 import { collectToolingBuffers } from '../utils/askAiTrigger'
 import { countContextChars, estimateTokens } from '../utils/contextUsage'
 import {
+  buildRequestAssembly,
   canCompact as hasCompactiblePrefix,
   exportTranscriptMarkdown,
   insertCompactMessage,
-  lastCompactIndex,
   removeCompactMessage,
   splitForCompaction,
-  summaryForRequest,
-  summarySystemMessage,
-  tailBoundaryMatches,
-  tailForRequest
+  tailBoundaryMatches
 } from '../utils/contextAssembly'
 import LoadingSkeleton from './LoadingSkeleton'
 import { decideOnlineTransition } from '../utils/transition'
@@ -593,8 +589,9 @@ export default function KimiWebView({
           // chat carries the six tools over its own directory — no markers,
           // no arming. The persistent layer (plus the optional armed run.json
           // skill) rides as system messages; main appends `.rules.md` fresh
-          // from disk per request. The history goes through the compaction
-          // assembly (§4.3): summary + the last K whole turns.
+          // from disk per request. The history goes through the two-regime
+          // assembly (§4.3): full history before the first summary, summary
+          // + the last K whole turns after it.
           const assemblyMessages = buildAssembly(current.messages, runSkillArmedRef.current)
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
           const record = { requestId, text: '', started: false, toolCalls: 0 }
@@ -1090,25 +1087,20 @@ export default function KimiWebView({
   // (a full char/byte walk per render would jank during streaming); the
   // live stream's provisional text is added on top at render time.
   //
-  // The request assembly (design doc 2026-11-29 §4.3): persistent layer +
-  // the compact summary as a system message + the last K whole turns —
-  // the counters and the send path share this builder, so the displayed
-  // «≈%» is the thinned assembly's, never the full record's.
+  // The request assembly (design doc 2026-11-29 §4.3): built by the shared
+  // pure builder — full history before the first summary (the §4.1 interim),
+  // summary + the last K whole turns after it. The counters and the send
+  // path share this builder, so the displayed «≈%» is the sent assembly's.
   const keepTurns = Number(budgetValues?.transcriptWirePairsKeepTurns ?? 10)
   const buildAssembly = (
     messages: import('../utils/offlineManagerSchema').Message[],
     skillArmed: boolean
-  ): Array<{ role: string; content: string }> => {
-    const summary = summaryForRequest(messages)
-    const compactIdx = lastCompactIndex(messages)
-    const compactedAt = compactIdx >= 0 ? messages[compactIdx].timestamp : 0
-    return [
-      { role: 'system', content: TOOLING_SYSTEM_LAYER },
-      ...(summary !== null ? [summarySystemMessage(summary, compactedAt)] : []),
-      ...(skillArmed ? [{ role: 'system', content: RUN_JSON_SKILL }] : []),
-      ...toApiMessages(tailForRequest(messages, keepTurns))
-    ]
-  }
+  ): Array<{ role: string; content: string }> =>
+    buildRequestAssembly(messages, {
+      systemLayer: TOOLING_SYSTEM_LAYER,
+      runSkill: skillArmed ? RUN_JSON_SKILL : null,
+      keepTurns
+    })
   const storedMessages = activeConversation?.messages
   const transcriptBytes = useMemo(
     () => (storedMessages ? JSON.stringify(storedMessages).length : 0),
