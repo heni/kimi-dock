@@ -117,8 +117,12 @@ export function buildRequestAssembly(
 }
 
 export interface CompactSplit {
-  // Everything the summarizer sees: the collapsed region INCLUDING any
-  // previous summary's text (re-compaction folds it in).
+  // Everything the summarizer sees. First compaction: the collapsed region
+  // from index 0. Re-compaction: the previous summary marker plus the turns
+  // since — normalizePrefixForSummary folds the marker's text in, and the
+  // turns an earlier summary already folded stay out. Record growth alone
+  // no longer inflates the prefix; it can exceed the budget only when the
+  // post-summary segment itself does (the honest refusal still applies).
   prefix: Message[]
   // The verbatim tail that stays in every request.
   tail: Message[]
@@ -126,7 +130,11 @@ export interface CompactSplit {
 
 export function splitForCompaction(messages: readonly Message[], keepTurns: number): CompactSplit {
   const tail = tailForRequest(messages, keepTurns)
-  return { prefix: messages.slice(0, messages.length - tail.length), tail }
+  const collapsed = messages.slice(0, messages.length - tail.length)
+  // The tail always starts after the newest marker, so on a re-compaction
+  // the marker is inside the collapsed region — the prefix starts AT it.
+  const from = lastCompactIndex(collapsed)
+  return { prefix: from >= 0 ? collapsed.slice(from) : collapsed, tail }
 }
 
 // True when there is anything worth compacting: a non-empty collapsed
@@ -167,14 +175,19 @@ export function isDegenerateSummary(summary: string): boolean {
 }
 
 // The identity of the request tail at a given moment: the id of its first
-// message (null when the tail is empty) and its length. Captured before the
-// summarizer call and re-checked against a FRESH record inside the write
-// lock — if a message landed mid-compaction the keep-window shifts, and
-// inserting the marker against the stale boundary would drop a
-// never-summarized turn below it.
+// message (null when the tail is empty), its length, and the id of the
+// newest summary marker (null when none). Captured before the summarizer
+// call and re-checked against a FRESH record inside the write lock — if a
+// message landed mid-compaction the keep-window shifts, and inserting the
+// marker against the stale boundary would drop a never-summarized turn
+// below it. The marker id pins the regime the summary was computed
+// against: deleting the newest summary (the undo) mid-call restores the
+// folded turns to the assembly, and an insert against the stale regime
+// would silently re-fold them even when the K-window itself did not move.
 export interface TailBoundary {
   firstId: string | null
   length: number
+  markerId: string | null
 }
 
 export function tailBoundaryMatches(
@@ -183,7 +196,11 @@ export function tailBoundaryMatches(
   expected: TailBoundary
 ): boolean {
   const tail = tailForRequest(messages, keepTurns)
-  return (tail[0]?.id ?? null) === expected.firstId && tail.length === expected.length
+  return (
+    (tail[0]?.id ?? null) === expected.firstId &&
+    tail.length === expected.length &&
+    (messages[lastCompactIndex(messages)]?.id ?? null) === expected.markerId
+  )
 }
 
 // §4.3: deleting the compact message is the undo — the assembly returns to

@@ -19,6 +19,7 @@ import {
   canCompact as hasCompactiblePrefix,
   exportTranscriptMarkdown,
   insertCompactMessage,
+  lastCompactIndex,
   removeCompactMessage,
   splitForCompaction,
   tailBoundaryMatches
@@ -635,9 +636,21 @@ export default function KimiWebView({
             streamWaitersRef.current.delete(requestId)
             requestConvRef.current.delete(requestId)
             streamsRef.current.delete(conversationId)
+            // The 100%-gate refusal (classified by the code, never the
+            // text) lists generic remedies; when a collapsed region exists
+            // the in-app one is compaction — name it (main stays ignorant
+            // of compaction semantics, so the enrichment lives here).
+            const compactRemedy =
+              startResult?.code === 'context_exceeded' &&
+              hasCompactiblePrefix(
+                current.messages,
+                Number(budgetValues?.transcriptWirePairsKeepTurns ?? 10)
+              )
+                ? ' Or compact the earlier turns — the button by the context counter.'
+                : ''
             setSendError({
               convId: conversationId,
-              message: startResult?.error || 'Failed to start the request'
+              message: (startResult?.error || 'Failed to start the request') + compactRemedy
             })
             failed = true
             break
@@ -814,7 +827,7 @@ export default function KimiWebView({
         }
       }
     },
-    [pushSteering, withRecordLock]
+    [budgetValues, pushSteering, withRecordLock]
   )
 
   // Flush queued messages when the network (or the viewed conversation)
@@ -1243,7 +1256,14 @@ export default function KimiWebView({
         // FRESH record under the lock and refuses if the boundary moved —
         // against a stale window the marker would land one turn earlier and
         // a never-summarized turn would drop from every future assembly.
-        const boundary = { firstId: tail[0]?.id ?? null, length: tail.length }
+        // The marker id pins the regime too: deleting the newest summary
+        // mid-call (the undo) must refuse the insert, not re-fold the turns
+        // the user just restored.
+        const boundary = {
+          firstId: tail[0]?.id ?? null,
+          length: tail.length,
+          markerId: current.messages[lastCompactIndex(current.messages)]?.id ?? null
+        }
         const manifest = await buildChatManifest(convId)
         const result = await window.api?.contextCompact?.({
           chatId: convId,

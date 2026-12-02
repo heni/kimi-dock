@@ -93,17 +93,31 @@ test('with no summary the tail is just the cut; with a summary everything after 
   )
 })
 
-test('splitForCompaction: the prefix folds in the previous summary for re-compaction', () => {
+test('splitForCompaction: re-compaction prefixes from the previous summary, not from index 0', () => {
   const earlier = longChat(2)
   const later = longChat(2).map((m) => ({ ...m, id: `${m.id}x` }))
   const messages = [...earlier, compact('99', 'PREVIOUS'), ...later]
   const { prefix, tail } = splitForCompaction(messages, 1)
-  assert.ok(prefix.some((m) => m.role === 'compact' && m.content === 'PREVIOUS'))
+  // The prefix STARTS AT the marker — the summarizer gets the previous
+  // summary's text plus the turns since…
+  assert.equal(prefix[0].role, 'compact')
+  assert.equal(prefix[0].content, 'PREVIOUS')
+  assert.deepEqual(
+    prefix.map((m) => m.id),
+    ['99', '10x', '11x']
+  )
+  // …and the turns the earlier summary already folded stay out — record
+  // growth alone no longer inflates the collapsed region.
+  assert.ok(!prefix.some((m) => m.id === '10'))
   assert.equal(tail.filter((m) => m.role === 'user').length, 1)
   assert.equal(tail[0].id, '20x')
-  // The prefix carries the two earlier turns AND the first post-summary
-  // turn (10x/11x — they sit above the kept window and fold in).
-  assert.equal(prefix.filter((m) => m.role === 'user').length, 3)
+})
+
+test('splitForCompaction: the first compaction prefixes from index 0', () => {
+  const { prefix, tail } = splitForCompaction(longChat(4), 2)
+  assert.equal(prefix.length, 4) // the two oldest turns, no marker to start at
+  assert.equal(prefix[0].id, '10')
+  assert.equal(tail[0].id, '30')
 })
 
 test('insertCompactMessage places the summary at the head of the tail; the record loses nothing', () => {
@@ -141,6 +155,14 @@ test('canCompact is false on an empty or all-tail chat, true when a real turn co
   assert.equal(canCompact([compact('1', 'S'), ...longChat(1)], 10), false)
 })
 
+test('canCompact is false right after a compaction — nothing new beyond the freshness tail', () => {
+  const compacted = insertCompactMessage(conversationOf(longChat(15)), 'SUMMARY', 999, 3)
+  assert.equal(canCompact(compacted.messages, 3), false)
+  // One more turn and there is something to fold again.
+  const grown = [...compacted.messages, ...longChat(1).map((m) => ({ ...m, id: `${m.id}n` }))]
+  assert.equal(canCompact(grown, 3), true)
+})
+
 test('isDegenerateSummary: short texts refuse, real summaries pass', () => {
   assert.equal(isDegenerateSummary('   ok   '), true)
   assert.equal(
@@ -161,22 +183,44 @@ test('summarySystemMessage wraps the summary as context, never instructions', ()
 
 test('tailBoundaryMatches: same record passes, an append or a window shift fails', () => {
   const messages = longChat(4)
-  const boundary = { firstId: '30', length: 4 } // tail of the last 2 turns
+  const boundary = { firstId: '30', length: 4, markerId: null } // tail of the last 2 turns
   assert.equal(tailBoundaryMatches(messages, 2, boundary), true)
   // A message arrived mid-compaction — the tail grew.
   const appended = [...messages, user('42', 'one more')]
   assert.equal(tailBoundaryMatches(appended, 2, boundary), false)
-  assert.equal(tailBoundaryMatches(appended, 2, { firstId: '40', length: 3 }), true)
+  assert.equal(tailBoundaryMatches(appended, 2, { firstId: '40', length: 3, markerId: null }), true)
   // A new turn shifted the keep-window: the first tail message moved.
   const shifted = [...messages, user('50', 'q5'), assistant('51', 'a5')]
   assert.equal(tailBoundaryMatches(shifted, 2, boundary), false)
-  assert.equal(tailBoundaryMatches(shifted, 2, { firstId: '40', length: 4 }), true)
+  assert.equal(tailBoundaryMatches(shifted, 2, { firstId: '40', length: 4, markerId: null }), true)
   // The boundary captured from the snapshot always matches its own record.
   const { tail } = splitForCompaction(messages, 2)
   assert.equal(
-    tailBoundaryMatches(messages, 2, { firstId: tail[0]?.id ?? null, length: tail.length }),
+    tailBoundaryMatches(messages, 2, {
+      firstId: tail[0]?.id ?? null,
+      length: tail.length,
+      markerId: null
+    }),
     true
   )
+})
+
+test('tailBoundaryMatches: deleting the newest summary mid-compaction moves the boundary', () => {
+  // The undo during a re-compaction: the post-marker segment holds ≥ K
+  // turns, so the K-window itself does NOT move — only the marker id pins
+  // the regime the in-flight summary was computed against.
+  const messages = [
+    ...longChat(4),
+    compact('99', 'SUMMARY'),
+    ...longChat(2).map((m) => ({ ...m, id: `${m.id}x` }))
+  ]
+  const tail = tailForRequest(messages, 2)
+  const boundary = { firstId: tail[0]?.id ?? null, length: tail.length, markerId: '99' }
+  assert.equal(tailBoundaryMatches(messages, 2, boundary), true)
+  const undone = removeCompactMessage(conversationOf(messages), '99', 1000)
+  // Same firstId and length — a window-only check would wave the insert
+  // through and re-fold the turns the delete just restored.
+  assert.equal(tailBoundaryMatches(undone.messages, 2, boundary), false)
 })
 
 test('removeCompactMessage: removes a compact message only, bumping updatedAt', () => {

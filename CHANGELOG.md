@@ -22,12 +22,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   remains only as the freshness boundary at compaction time — the last K
   turns are not summarized and stay verbatim (a deliberate deviation
   from the field, which folds everything; a re-compaction folds them
-  into the next summary). Twelve new unit tests pin the invariant and
+  into the next summary). Fifteen new unit tests pin the invariant and
   its edge cases (exact freshness boundary, turn never split, pending
   message always in, re-compaction folding, deleting the newer of two
   summaries, undo after new turns, keepTurns=1, compact-first record,
-  no compact role on the wire) — the three discriminating ones
-  RED-verified against the sliding-window formula.
+  no compact role on the wire, the bounded re-compaction prefix, nothing
+  to compact right after one, marker deletion mid-compaction) — the
+  three discriminating ones RED-verified against the sliding-window
+  formula.
+- **Re-compaction stays possible on long chats** (found in review of the
+  above): the summarizer's prefix on a re-compaction was the whole record
+  from index 0 — including turns the previous summary had already folded
+  (the record never shrinks) — so at the second hard-band crossing it
+  exceeded `contextBudgetChars` and the prefix-budget gate refused,
+  making re-compaction impossible for exactly the long chats the feature
+  serves. The prefix now starts at the previous summary marker: the
+  summarizer gets the previous summary's text plus the turns since,
+  never the already-folded verbatim turns, so record growth alone no
+  longer inflates the collapsed region — it can exceed the budget only
+  when the post-summary segment itself does (then the same honest
+  refusal applies). The first compaction (no marker) still prefixes
+  from index 0, and `canCompact` is false right after a compaction with
+  no new turns beyond the freshness tail.
+- **An undo landing mid-compaction no longer re-folds the restored
+  turns** (pre-existing since 3.10.3, found in review): the compaction
+  insert re-checked only the K-window (first tail message id + length),
+  so deleting the newest summary marker while its re-compaction's
+  summarizer call was in flight went undetected when the post-marker
+  segment held ≥ K turns, and the insert silently re-folded the turns
+  the delete had just restored. The captured boundary now pins the
+  newest marker's identity, and the insert re-checks it against the
+  fresh record — the undo refuses the insert as 'boundary-moved'.
 
 ## [3.10.6] - 2026-12-02
 
