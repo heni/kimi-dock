@@ -9,6 +9,7 @@
 // re-compaction folds the previous summary's text into the new prefix.
 
 import type { Conversation, Message } from './offlineManagerSchema'
+import { toApiMessages } from './chatFlow.js'
 
 // Degenerate-summary floor (design doc §4.3 «честные отказы»): shorter than
 // this, a "summary" carries no substance and the compact is refused, keeping
@@ -74,9 +75,37 @@ export function cutToLastTurns(messages: readonly Message[], keepTurns: number):
 
 // The request tail: everything after the newest summary, capped to the last
 // keepTurns turns. Pending messages are the newest, so they are always in.
+// This is the compaction keep-window — the assembly applies it only AFTER a
+// summary exists (see buildRequestAssembly); the compaction machinery
+// (split/insert/boundary) uses it to locate that window.
 export function tailForRequest(messages: readonly Message[], keepTurns: number): Message[] {
   const after = lastCompactIndex(messages) + 1
   return cutToLastTurns(messages.slice(after), keepTurns)
+}
+
+// The full request assembly (§4.3): the persistent system layer, the compact
+// summary as a marked system message when one exists, the optional run.json
+// skill, and the history. Two regimes: BEFORE the first summary the history
+// goes in full (the §4.1 interim — the non-evictable core is user/assistant
+// messages; §4.1's fact-strings and class eviction are T2, not implemented);
+// AFTER a summary exists the assembly is the summary + the last keepTurns
+// whole turns, so the ≈% counter falls on compaction and the summary is what
+// carries the older turns' substance. The send path and the counter share
+// this builder — the displayed ratio is always the sent assembly's.
+export function buildRequestAssembly(
+  messages: readonly Message[],
+  options: { systemLayer: string; runSkill: string | null; keepTurns: number }
+): Array<{ role: string; content: string }> {
+  const summary = summaryForRequest(messages)
+  const compactIndex = lastCompactIndex(messages)
+  const compactedAt = compactIndex >= 0 ? messages[compactIndex].timestamp : 0
+  const history = summary !== null ? tailForRequest(messages, options.keepTurns) : [...messages]
+  return [
+    { role: 'system', content: options.systemLayer },
+    ...(summary !== null ? [summarySystemMessage(summary, compactedAt)] : []),
+    ...(options.runSkill !== null ? [{ role: 'system', content: options.runSkill }] : []),
+    ...toApiMessages(history)
+  ]
 }
 
 export interface CompactSplit {

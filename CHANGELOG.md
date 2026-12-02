@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.6] - 2026-12-02
+
+### Fixed
+
+- **Pre-compaction requests no longer drop turns older than K** (an owner
+  acceptance question — "does the context estimate actually change after
+  compaction?" — uncovered it): 3.10.3 applied the
+  `transcriptWirePairsKeepTurns` window to EVERY request assembly, so a
+  long chat before any compaction silently sent only the last K turns —
+  the §4.1 non-evictable core (user and assistant messages) was dropped
+  with no summary and no marker. The ≈% counter priced the same capped
+  window, so it could not fall on compaction (it grew by the summary
+  size), deleting the summary did not restore the full history, and the
+  soft/hard triggers plus the interim refusal gate priced the window
+  instead of the chat. The assembly is now two-regime per the §4.3
+  addendum: full history before the first summary (the §4.1 interim
+  until T2 lands fact-strings), summary + last K whole turns after it.
+  The builder is extracted as the pure `buildRequestAssembly` shared by
+  the send path, the counter and the tests; new unit tests pin both
+  regimes and the counter falling on compaction / restoring on undo
+  (RED-verified against the old always-cap formula).
+
 ## [3.10.5] - 2026-12-02
 
 ### Fixed

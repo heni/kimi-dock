@@ -8,6 +8,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  buildRequestAssembly,
   canCompact,
   cutToLastTurns,
   exportTranscriptMarkdown,
@@ -21,6 +22,7 @@ import {
   tailBoundaryMatches,
   tailForRequest
 } from '../.tmp/unit-build/renderer/src/utils/contextAssembly.js'
+import { countContextChars } from '../.tmp/unit-build/main/contextMeter.js'
 
 const user = (id, content, extra = {}) => ({
   id,
@@ -246,4 +248,62 @@ test('exportTranscriptMarkdown renders all roles and marks attachments as not in
   assert.ok(md.includes('SUMMARY TEXT'))
   assert.ok(md.includes('[attachment: a.png (image/png, 12 bytes) — not included]'))
   assert.ok(!md.includes('export truncated'))
+})
+
+const conversationOf = (messages) => ({
+  id: 'c',
+  title: 't',
+  createdAt: 0,
+  updatedAt: 0,
+  isOffline: true,
+  messages
+})
+
+test('buildRequestAssembly: before the first summary the FULL history rides, even past K turns', () => {
+  // §4.1 interim (design doc §4.3 «до первой сводки сборка — по §4.1»): the
+  // non-evictable core is the user/assistant messages themselves; §4.1's
+  // fact-strings are T2. A K-window here would silently drop older turns.
+  const messages = longChat(15)
+  const assembly = buildRequestAssembly(messages, {
+    systemLayer: 'LAYER',
+    runSkill: null,
+    keepTurns: 3
+  })
+  assert.equal(assembly.length, 1 + messages.length)
+  assert.equal(assembly[0].content, 'LAYER')
+  assert.ok(assembly.some((m) => m.content === 'question 1'))
+})
+
+test('buildRequestAssembly: after a summary the assembly is layer + summary + last K turns', () => {
+  const compacted = insertCompactMessage(conversationOf(longChat(15)), 'SUMMARY', 999, 3)
+  const assembly = buildRequestAssembly(compacted.messages, {
+    systemLayer: 'LAYER',
+    runSkill: null,
+    keepTurns: 3
+  })
+  // Layer + the summary system message + 3 turns × (user + assistant).
+  assert.equal(assembly.length, 2 + 6)
+  assert.ok(assembly[1].content.includes('SUMMARY'))
+  // Turns older than the window are out of the request — the summary
+  // carries their substance instead.
+  assert.ok(!assembly.some((m) => m.content === 'question 1'))
+  assert.ok(assembly.some((m) => m.content === 'question 15'))
+})
+
+test('the ≈% counter basis falls on compaction and the undo restores it', () => {
+  // The acceptance claim behind «счётчик контекста падает»: the counter and
+  // the send path share buildRequestAssembly, so counting it before/after
+  // is counting what is displayed and sent.
+  const fat = (m) => ({ ...m, content: `${m.content} ${'x'.repeat(300)}` })
+  const messages = longChat(15).map(fat)
+  const opts = { systemLayer: 'LAYER', runSkill: null, keepTurns: 3 }
+  const before = countContextChars(buildRequestAssembly(messages, opts))
+  const compacted = insertCompactMessage(conversationOf(messages), 'S'.repeat(400), 999, 3)
+  const after = countContextChars(buildRequestAssembly(compacted.messages, opts))
+  assert.ok(after < before, `counter basis must fall: ${String(after)} !< ${String(before)}`)
+  // The record itself kept every turn — only the request assembly thinned.
+  assert.equal(compacted.messages.length, messages.length + 1)
+  const compactId = compacted.messages.find((m) => m.role === 'compact').id
+  const undone = removeCompactMessage(compacted, compactId, 1000)
+  assert.equal(countContextChars(buildRequestAssembly(undone.messages, opts)), before)
 })
