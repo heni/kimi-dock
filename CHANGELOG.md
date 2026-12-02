@@ -13,8 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   «Compact» looked like a hung UI): the summarizer call is one
   non-streaming request that can run for tens of seconds with no
   feedback. While a compaction runs — manual or automatic — the header
-  button becomes a disabled «⇤ compacting…» with a spinner, the confirm
-  strip shows a live status line, and the suggestion banner's button
+  button becomes a disabled «⇤ compacting…», the confirm strip shows a
+  live status line with a spinner, and the suggestion banner's button
   disables. The indicator is per-chat: switching conversations never
   shows another chat's progress (ui-design §5/§10 — every async action
   has visible status).
