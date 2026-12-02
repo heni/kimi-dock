@@ -97,7 +97,7 @@
   live output pointer pinned), tool runs and the run panel share one
   global concurrency pool with turn deadlines, and every enforcement
   event lands in the service log — Settings → Advanced tunes all of it.
-  Long chats stay cheap: older turns can be collapsed into a model-written
+  Long chats stay cheap: older turns can be compacted into a model-written
   summary that replaces the prefix in requests only — the transcript
   keeps everything, and deleting the summary restores the full prefix.
 - **✨ Ask AI** — one click prefills a question about the current file's

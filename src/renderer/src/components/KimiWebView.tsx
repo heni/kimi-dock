@@ -1446,7 +1446,7 @@ export default function KimiWebView({
                 <button
                   className="axis-counter compact-btn"
                   onClick={() => setCompactConfirm((v) => !v)}
-                  title="Collapse the earlier turns into a model-written summary — the full transcript stays in the chat; delete the summary message to restore the full prefix in requests"
+                  title="Compact the earlier turns into a model-written summary — the full transcript stays in the chat; delete the summary message to restore the full prefix in requests"
                 >
                   ⇤ compact
                 </button>
@@ -1454,14 +1454,14 @@ export default function KimiWebView({
               {compactConfirm && (
                 <span className="compact-confirm">
                   <span className="compact-confirm-text">
-                    Collapse the earlier turns into a summary? The full text stays in the
+                    Compact the earlier turns into a summary? The full text stays in the
                     transcript.
                   </span>
                   <button className="btn-mini" onClick={() => void runCompact(true)}>
-                    Export, then collapse
+                    Export, then compact
                   </button>
                   <button className="btn-mini primary" onClick={() => void runCompact(false)}>
-                    Collapse
+                    Compact
                   </button>
                   <button className="btn-mini" onClick={() => setCompactConfirm(false)}>
                     ×
@@ -1473,11 +1473,11 @@ export default function KimiWebView({
           {activeConversation && showCompactSuggestion && (
             <div className="compact-suggestion">
               <span>
-                Context ≈{String(Math.round(contextRatio * 100))}% — collapse the earlier turns to
+                Context ≈{String(Math.round(contextRatio * 100))}% — compact the earlier turns to
                 keep the chat fast.
               </span>
               <button className="btn-mini primary" onClick={() => void runCompact(false)}>
-                Collapse
+                Compact
               </button>
               <button
                 className="btn-mini"
