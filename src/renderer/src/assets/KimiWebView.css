@@ -585,6 +585,33 @@
   padding: 0 4px;
 }
 
+/* Iteration-budget pause: the same bar geometry as .send-error, but an
+   informational state (amber), not a failure (red). */
+.paused-notice {
+  background: rgba(255, 193, 7, 0.1);
+  border-top: 1px solid rgba(255, 193, 7, 0.4);
+  color: #ffc107;
+}
+
+.paused-continue {
+  background: rgba(255, 193, 7, 0.15);
+  border: 1px solid rgba(255, 193, 7, 0.5);
+  color: #ffc107;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 13px;
+  padding: 4px 14px;
+  white-space: nowrap;
+}
+
+.paused-continue:hover {
+  background: rgba(255, 193, 7, 0.3);
+}
+
+.paused-dismiss {
+  color: #ffc107;
+}
+
 .send-btn {
   width: 44px;
   height: 44px;

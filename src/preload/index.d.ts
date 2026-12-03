@@ -87,6 +87,9 @@ declare global {
         requestId: string
         body: Record<string, unknown>
         tooling: { chatId: string; buffers?: Record<string, string> }
+        // Iteration-budget pause (design doc §6): resume the turn parked in
+        // main — main substitutes the parked wire state for body.messages.
+        resume?: boolean
       }) => Promise<{ success: boolean; error?: string; code?: string }>
       kimiApiStreamAbort: (requestId: string) => Promise<{ success: boolean; error?: string }>
       // Turn steering: one merged block of queued user messages, delivered at
@@ -107,6 +110,7 @@ declare global {
                 dispatched?: boolean
                 steerConsumed?: number
               }
+            | { requestId: string; type: 'paused'; iterations: number; steerConsumed?: number }
             | { requestId: string; type: 'error'; message: string }
         ) => void
       ) => () => void

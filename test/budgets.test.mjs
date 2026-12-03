@@ -31,7 +31,7 @@ test('the registry holds every parameter in range of its own default', () => {
   assert.equal(byName.get('serviceBudgetPerChatMB').def, 256)
   assert.equal(byName.get('contextBudgetChars').def, 960000)
   assert.equal(byName.get('runMaxOutputBytes').def, 1024 * 1024)
-  assert.equal(byName.get('turnMaxIterations').def, 6)
+  assert.equal(byName.get('turnMaxIterations').def, 30)
   assert.equal(byName.get('diskBounds.enabled').def, true)
 })
 
@@ -60,8 +60,8 @@ test('an out-of-range value is clamped with a warning, not silently', () => {
 
 test('a wrong type keeps the default with a warning', () => {
   const { values, warnings } = resolveBudgets({ turnMaxIterations: 'six', diskBounds: 1 })
-  assert.equal(values.turnMaxIterations, 6)
-  assert.deepEqual(warnings, [`turnMaxIterations: not a number — kept the default (6)`])
+  assert.equal(values.turnMaxIterations, 30)
+  assert.deepEqual(warnings, [`turnMaxIterations: not a number — kept the default (30)`])
 })
 
 test('a wrong-typed bool keeps the default with a warning', () => {
@@ -104,7 +104,7 @@ test('non-record overrides act as absent', () => {
   for (const junk of [null, 'x', 42, [1]]) {
     const { values, warnings } = resolveBudgets(junk)
     assert.deepEqual(warnings, [])
-    assert.equal(values.turnMaxIterations, 6)
+    assert.equal(values.turnMaxIterations, 30)
   }
 })
 
@@ -124,7 +124,7 @@ test('sanitizeBudgets: keeps valid values, drops unknown keys, keeps out-of-rang
   assert.deepEqual(sanitized, { turnMaxIterations: 99, sweepIntervalMinutes: 5 })
   // Out-of-range survives sanitizing (save succeeds) and is clamped at resolve time.
   const { values, warnings } = resolveBudgets(sanitized)
-  assert.equal(values.turnMaxIterations, 20)
+  assert.equal(values.turnMaxIterations, 40)
   assert.equal(warnings.length, 1)
 })
 
@@ -142,7 +142,7 @@ test('coerceBudgets: keeps out-of-range values for clamping at resolve time', ()
   const coerced = coerceBudgets({ turnMaxIterations: 99 })
   assert.deepEqual(coerced, { turnMaxIterations: 99 })
   const { values, warnings } = resolveBudgets(coerced)
-  assert.equal(values.turnMaxIterations, 20)
+  assert.equal(values.turnMaxIterations, 40)
   assert.equal(warnings.length, 1)
 })
 

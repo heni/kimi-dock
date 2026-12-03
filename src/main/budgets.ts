@@ -245,9 +245,9 @@ export const BUDGET_PARAMS: readonly BudgetParam[] = [
     name: 'turnMaxIterations',
     axis: 'tasks',
     kind: 'int',
-    def: 6,
+    def: 30,
     min: 1,
-    max: 20,
+    max: 40,
     unit: 'iterations'
   },
   {

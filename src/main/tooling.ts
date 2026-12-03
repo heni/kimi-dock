@@ -590,6 +590,23 @@ export function turnUserTextFromBody(messages: unknown[]): string {
   return ''
 }
 
+// A continuation after an iteration-budget pause (design doc 2026-11-29
+// §6): the wire state parked at the cap replaces the request body — the
+// renderer never sees tool messages, so it cannot rebuild them. The parked
+// model wins over the body's: the continuation runs on the model the turn
+// started with. Returns the PARKED turn-starting user text, which stays
+// the rules-gate anchor even when the convo's last user message is a
+// mid-turn steering block; the parked convo already carries the rules note
+// from the turn's start, so the caller must not re-apply it.
+export function applyResumeStart(
+  body: { model: unknown; messages: unknown },
+  parked: { convo: unknown[]; model: string; turnUserText: string }
+): string {
+  body.messages = parked.convo
+  body.model = parked.model
+  return parked.turnUserText
+}
+
 // --- dispatch -----------------------------------------------------------------
 
 function parseArgs(argsJson: unknown): Record<string, unknown> | string {
@@ -855,17 +872,24 @@ export interface AgentLoopHooks {
 // appends the assistant message and the dispatched role:tool results and
 // continues; a content round ends the loop. Waiting corrections are
 // delivered between iterations — after the tool results, before the next
-// round — so the model continues the SAME turn with them. Throws on API
-// errors (the round function propagates them) and on the iteration cap —
-// the caller surfaces both as an ordinary send failure. The iteration cap
+// round — so the model continues the SAME turn with them. The iteration cap
 // is the named `turnMaxIterations` budget, not a constant.
+// What a finished agent loop leaves behind. On the iteration cap the loop
+// does NOT throw (design doc 2026-11-29 §6: exhaustion is a pause, not an
+// error) — it returns the full wire state, so the caller can park it and
+// continue the same turn later: resuming is this same function called with
+// the capped convo and a fresh budget window. API errors still throw.
+export type AgentLoopResult =
+  | { kind: 'converged'; content: string }
+  | { kind: 'capped'; convo: unknown[]; iterations: number }
+
 export async function toolAgentLoop(
   streamRound: StreamRoundFn,
   deps: ToolingDeps,
   model: string,
   messages: unknown[],
   hooks: AgentLoopHooks = {}
-): Promise<string> {
+): Promise<AgentLoopResult> {
   const convo: unknown[] = [...messages]
   const maxIterations = Math.max(1, deps.budgets.turnMaxIterations)
   for (let iteration = 0; iteration < maxIterations; iteration++) {
@@ -897,7 +921,7 @@ export async function toolAgentLoop(
       }
       continue
     }
-    return round.content
+    return { kind: 'converged', content: round.content }
   }
-  throw new Error(`The tool loop did not converge in ${String(maxIterations)} iterations`)
+  return { kind: 'capped', convo, iterations: maxIterations }
 }
