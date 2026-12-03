@@ -716,7 +716,7 @@ function toolLogArg(name: unknown, args: Record<string, unknown>): string {
   let raw: unknown
   switch (name) {
     case 'read':
-      raw = args.path ?? '.' // the dispatcher's default: the root manifest
+      raw = asString(args.path) ?? '.' // the dispatcher's default: the root manifest
       break
     case 'write':
       raw = args.path

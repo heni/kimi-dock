@@ -822,6 +822,17 @@ test('logTool: the default read path logs as the root manifest argument', async 
   assert.equal(JSON.parse(result).files.length, 1, 'manifest success')
   assert.equal(entries[0].arg, '.')
   assert.equal(entries[0].outcome, 'ok')
+
+  // The dispatcher treats an empty or non-string path as absent (asString)
+  // and reads the root manifest — the log arg mirrors that, never '-'.
+  const empty = await dispatch(deps, 'read', { path: '' })
+  assert.equal(JSON.parse(empty).files.length, 1, 'empty path reads the root manifest')
+  const nonString = await dispatch(deps, 'read', { path: 42 })
+  assert.equal(JSON.parse(nonString).files.length, 1, 'non-string path reads the root manifest')
+  assert.deepEqual(
+    entries.map((e) => e.arg),
+    ['.', '.', '.']
+  )
 })
 
 test('logTool: long key arguments are truncated for the log line', async () => {
@@ -843,4 +854,52 @@ test('logTool: a throwing logTool never breaks the dispatch', async () => {
   })
   const result = await dispatch(deps, 'read', { path: 'a.txt' })
   assert.ok(result.includes('content here'), 'the tool result survives a logging failure')
+})
+
+test('logTool: malformed args JSON logs arg - and the parse error', async () => {
+  const chatDir = makeChatDir()
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+  // Bypass the dispatch helper: it JSON.stringifies, so a malformed args
+  // string has to reach dispatchToolingTool directly.
+  const result = await dispatchToolingTool(deps, 'read', 'not json{')
+  assert.match(JSON.parse(result).error, /not valid JSON/)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].name, 'read')
+  assert.equal(entries[0].arg, '-')
+  assert.equal(entries[0].outcome, 'error')
+  assert.match(entries[0].detail, /not valid JSON/)
+})
+
+test('logTool: a capped error line is classified by the prefix fallback', async () => {
+  const chatDir = makeChatDir()
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+  // Passes the nested-quantifier guard, fails `new RegExp`, and the error
+  // message quotes the 33k-char pattern — the JSON error line is capped
+  // into unparseable text, so only the {"error": prefix keeps it an error.
+  await dispatch(deps, 'search', { pattern: `${'a'.repeat(33000)}(` })
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].name, 'search')
+  assert.equal(entries[0].outcome, 'error')
+  assert.ok(entries[0].detail.startsWith('{"error":'), 'the detail is the raw capped line')
+  assert.equal(entries[0].detail.length, 201, '200 chars + ellipsis')
+  assert.ok(entries[0].detail.endsWith('…'))
+})
+
+test('logTool: a long error detail is truncated to 200 chars plus ellipsis', async () => {
+  const chatDir = makeChatDir()
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+  // ~300 chars: the JSON parses fine (normal error path), the detail truncates.
+  const result = await dispatch(deps, 'search', { pattern: `${'a'.repeat(300)}(` })
+  assert.match(JSON.parse(result).error, /invalid regular expression/)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].outcome, 'error')
+  assert.ok(
+    entries[0].detail.startsWith('invalid regular expression:'),
+    'the detail is the parsed error message'
+  )
+  assert.equal(entries[0].detail.length, 201, '200 chars + ellipsis')
+  assert.ok(entries[0].detail.endsWith('…'))
 })
