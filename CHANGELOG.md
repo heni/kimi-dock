@@ -5,6 +5,33 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.10] - 2026-12-04
+
+### Changed
+
+- **The turn iteration budget defaults to 30 (was 6), tunable up to 40**
+  (owner report: 6 was too few for real tool-driven tasks). The budget
+  remains the runaway-loop guard on the tasks axis; what changed is the
+  price of hitting it — see below.
+
+### Added
+
+- **Iteration-budget pause with continuation** (owner directive: hitting
+  the cap must not destroy the turn's work): exhausting
+  `turnMaxIterations` no longer fails the turn. The agent loop returns its
+  full wire state instead of throwing; main parks it (session-only, one
+  per chat) and emits a `paused` stream event. The partial reply persists
+  (the stopped-turn policy — real model output is kept), delivered
+  messages settle as synced, and an amber notice offers **Continue** —
+  resuming the same turn from the parked wire state (tool results are not
+  re-paid) with a fresh budget window, resolved at click time so a
+  Settings change takes effect — or **Dismiss**. A repeated cap pauses
+  again (the notice accumulates the rounds). A fresh send in the chat
+  forks the history and drops the parked state; an app restart forfeits
+  the continuation but keeps the persisted partial reply. `.rules.md` is
+  not re-applied on resume — the parked state already carries the note,
+  and re-appending would duplicate it.
+
 ## [3.10.9] - 2026-12-03
 
 ### Added

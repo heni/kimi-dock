@@ -1541,24 +1541,53 @@ async function runChatStream(
       }
       return round
     }
-    await toolAgentLoop(roundWithProgress, deps, body.model as string, body.messages as unknown[], {
-      // Tool-call boundary: merge EVERY block pushed since the last
-      // boundary into one insertion (≤1 per boundary by construction) and
-      // count the renderer's blocks — the renderer settles delivery by
-      // that count.
-      takeSteering: () => {
-        if (stream.steerBlocks.length === 0) return null
-        const merged = stream.steerBlocks.join('\n\n')
-        stream.steerConsumedBlocks += stream.steerBlocks.length
-        stream.steerBlocks.length = 0
-        return merged
+    const loopResult = await toolAgentLoop(
+      roundWithProgress,
+      deps,
+      body.model as string,
+      body.messages as unknown[],
+      {
+        // Tool-call boundary: merge EVERY block pushed since the last
+        // boundary into one insertion (≤1 per boundary by construction) and
+        // count the renderer's blocks — the renderer settles delivery by
+        // that count.
+        takeSteering: () => {
+          if (stream.steerBlocks.length === 0) return null
+          const merged = stream.steerBlocks.join('\n\n')
+          stream.steerConsumedBlocks += stream.steerBlocks.length
+          stream.steerBlocks.length = 0
+          return merged
+        }
       }
-    })
+    )
     if (lastUsagePromptTokens !== null && lastRequestChars > 0) {
       const coefficient = getContextCalibrator().observe(lastRequestChars, lastUsagePromptTokens)
       persistContextCalibration(coefficient)
     }
-    sendEvent({ type: 'done', aborted: false, steerConsumed: stream.steerConsumedBlocks })
+    if (loopResult.kind === 'capped') {
+      // Iteration-budget pause (design doc §6): park the wire state for a
+      // continuation and tell the renderer — NOT an error; the partial
+      // reply and the delivered messages settle like a stopped turn's.
+      pausedLoops.set(chatId, {
+        convo: loopResult.convo,
+        model: body.model as string,
+        turnUserText: tooling.turnUserText,
+        pausedAt: Date.now()
+      })
+      logService(
+        'stream',
+        `paused chat=${chatId}: iteration budget (${String(loopResult.iterations)}) reached`
+      )
+      sendEvent({
+        type: 'paused',
+        iterations: loopResult.iterations,
+        // Consumed steering must settle exactly like on done — otherwise
+        // the renderer re-queues blocks the model already saw.
+        steerConsumed: stream.steerConsumedBlocks
+      })
+    } else {
+      sendEvent({ type: 'done', aborted: false, steerConsumed: stream.steerConsumedBlocks })
+    }
   } catch (error) {
     if (stream.controller.signal.aborted) {
       // Whatever the abort's reason, the turn's processes die with it
@@ -1596,8 +1625,20 @@ async function runChatStream(
   }
 }
 
+// Parked turn state for the iteration-budget pause (design doc 2026-11-29
+// §6): the full wire convo of a capped turn, kept for a continuation.
+// Session-only (like the run journal): an app restart forfeits the
+// continuation — the persisted partial reply stays. One entry per chat.
+const pausedLoops = new Map<
+  string,
+  { convo: unknown[]; model: string; turnUserText: string; pausedAt: number }
+>()
+
 ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
   if (!isRecord(payload)) {
+    return { success: false, error: 'Invalid stream payload' }
+  }
+  if (payload.resume !== undefined && typeof payload.resume !== 'boolean') {
     return { success: false, error: 'Invalid stream payload' }
   }
   const requestId = payload.requestId
@@ -1633,8 +1674,37 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
   try {
     const chatId = payload.tooling.chatId
     const chatDir = resolveChatDir(getWorkspaceRoot(), chatId)
-    // `.rules.md` joins the system layer per request, fresh from disk.
-    applyChatRules(payload.body, chatDir, budgetValues['rulesMaxBytes'] as number)
+    // A continuation (design doc §6 pause): the wire state parked at the
+    // iteration cap replaces the body — the renderer never sees tool
+    // messages, so it cannot rebuild them. The parked entry is consumed by
+    // the resume (a new cap re-parks it); a fresh turn forks the history
+    // and drops the parked state.
+    let pausedTurnUserText: string | null = null
+    if (payload.resume === true) {
+      const paused = pausedLoops.get(chatId)
+      if (!paused) {
+        return {
+          success: false,
+          code: 'no_paused_turn',
+          error:
+            'The paused turn is no longer available (the app restarted or a newer turn ran) — re-send your message to start a fresh turn.'
+        }
+      }
+      pausedLoops.delete(chatId)
+      payload.body.messages = paused.convo
+      payload.body.model = paused.model
+      pausedTurnUserText = paused.turnUserText
+      logService('stream', `resume chat=${chatId}: continuing the parked turn`)
+    } else {
+      pausedLoops.delete(chatId)
+    }
+    // `.rules.md` joins the system layer per request, fresh from disk. A
+    // resumed turn skips this: its parked wire state already carries the
+    // rules note from the turn's start, and the note is appended to the
+    // system message (not replaced) — re-applying would duplicate it.
+    if (pausedTurnUserText === null) {
+      applyChatRules(payload.body, chatDir, budgetValues['rulesMaxBytes'] as number)
+    }
     // Interim context gate (design doc 2026-11-29 §10 T1): the assembled
     // request is measured BEFORE anything is dispatched; at ≥ the named
     // char budget the send is refused with the named state and its paths.
@@ -1661,8 +1731,10 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
     // The user message that started THIS turn — the deterministic gate
     // for model writes to `.rules.md` (design doc §4 write). Steering
     // blocks arrive after this snapshot; a rules change requested
-    // mid-turn starts the NEXT turn with the gate open.
-    const turnUserText = turnUserTextFromBody(payload.body.messages as unknown[])
+    // mid-turn starts the NEXT turn with the gate open. A resumed turn
+    // keeps its original anchor (it is the SAME turn).
+    const turnUserText =
+      pausedTurnUserText ?? turnUserTextFromBody(payload.body.messages as unknown[])
     // A missing chat directory is NOT an error: a brand-new chat gets its
     // directory on the first write (writeTextFile mkdirs), read('.')
     // answers with an empty manifest, get_run_output with "no runs".

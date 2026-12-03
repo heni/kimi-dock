@@ -474,7 +474,7 @@ test('a content round ends the loop and returns the content', async () => {
   const result = await toolAgentLoop(streamRound, deps, 'model-x', [
     { role: 'user', content: 'hi' }
   ])
-  assert.equal(result, 'the answer')
+  assert.deepEqual(result, { kind: 'converged', content: 'the answer' })
   assert.equal(rounds.length, 1)
   assert.equal(rounds[0].tools, TOOLING_TOOLS)
 })
@@ -499,7 +499,7 @@ test('a tool round appends the assistant message and dispatched results, then co
     })
   })
   const result = await toolAgentLoop(streamRound, deps, 'm', [{ role: 'user', content: 'help' }])
-  assert.equal(result, 'fixed it')
+  assert.deepEqual(result, { kind: 'converged', content: 'fixed it' })
   assert.equal(seen[0].messages.length, 1)
   assert.equal(seen[1].messages.length, 3)
   const [assistantMsg, toolMsg] = seen[1].messages.slice(1)
@@ -511,15 +511,48 @@ test('a tool round appends the assistant message and dispatched results, then co
   assert.match(toolMsg.content, /boom/)
 })
 
-test('the iteration cap comes from the turnMaxIterations budget, not a constant', async () => {
+test('the iteration cap comes from the turnMaxIterations budget and returns the resumable state', async () => {
   let calls = 0
   const streamRound = async () => {
     calls++
     return toolRound([{ id: `call_${calls}`, name: 'tooling_rules', arguments: '{}' }])
   }
   const { deps } = makeDeps(makeChatDir(), { budgets: budgets({ turnMaxIterations: 2 }) })
-  await assert.rejects(toolAgentLoop(streamRound, deps, 'm', []), /did not converge in 2/)
+  const result = await toolAgentLoop(streamRound, deps, 'm', [{ role: 'user', content: 'go' }])
   assert.equal(calls, 2)
+  assert.equal(result.kind, 'capped')
+  assert.equal(result.iterations, 2)
+  // The pause keeps the full wire state: the user message, each round's
+  // assistant tool_calls and every dispatched tool result — nothing the
+  // turn paid for is lost.
+  assert.equal(result.convo[0].role, 'user')
+  const roles = result.convo.map((m) => m.role)
+  assert.deepEqual(roles, ['user', 'assistant', 'tool', 'assistant', 'tool'])
+  assert.match(result.convo[2].content, /SKILL-DOCUMENT/)
+  assert.match(result.convo[4].content, /SKILL-DOCUMENT/)
+})
+
+test('a capped loop resumes from its convo and converges — the tool work is not re-paid', async () => {
+  let calls = 0
+  const cappedRound = async () => {
+    calls++
+    return toolRound([{ id: `call_${calls}`, name: 'tooling_rules', arguments: '{}' }])
+  }
+  const { deps } = makeDeps(makeChatDir(), { budgets: budgets({ turnMaxIterations: 2 }) })
+  const capped = await toolAgentLoop(cappedRound, deps, 'm', [{ role: 'user', content: 'go' }])
+  assert.equal(capped.kind, 'capped')
+
+  // The continuation: the same loop, fed the paused convo, with a fresh
+  // budget window — the first round already sees the full prior state.
+  const seen = []
+  const resumeRound = async (body) => {
+    seen.push(body)
+    return contentRound('finished after the pause')
+  }
+  const resumed = await toolAgentLoop(resumeRound, deps, 'm', capped.convo)
+  assert.deepEqual(resumed, { kind: 'converged', content: 'finished after the pause' })
+  assert.equal(seen.length, 1, 'no round is re-run')
+  assert.equal(seen[0].messages.length, 5, 'the resume round carries the whole paused state')
 })
 
 test('the loop propagates round errors', async () => {
@@ -549,7 +582,7 @@ test('steering: a waiting correction is delivered at the tool-call boundary as o
   const result = await toolAgentLoop(streamRound, deps, 'm', [{ role: 'user', content: 'help' }], {
     takeSteering: () => 'actually, check src/'
   })
-  assert.equal(result, 'done')
+  assert.deepEqual(result, { kind: 'converged', content: 'done' })
   const second = seen[1].messages
   assert.equal(second[second.length - 1].role, 'user')
   assert.equal(second[second.length - 1].content, 'actually, check src/')

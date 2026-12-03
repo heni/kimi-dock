@@ -113,6 +113,13 @@ export default function KimiWebView({
     // retrying unchanged just refuses again.
     retryHint?: boolean
   } | null>(null)
+  // Iteration-budget pauses (design doc 2026-11-29 §6): per chat, the
+  // continuation offer parked after a capped turn — total tool rounds and
+  // budget windows so far. Session-only, mirroring main's parked wire
+  // state; a fresh send in the chat or a resume consumes it.
+  const [pausedTurns, setPausedTurns] = useState<Map<string, { rounds: number; windows: number }>>(
+    new Map()
+  )
   // The per-chat stream runtime: the provisional bubble's text mirrors the
   // viewed chat's record here; streamVersion bumps on every stream event so
   // the render path re-reads the refs (deltas arrive outside React's render
@@ -129,7 +136,7 @@ export default function KimiWebView({
   // many blocks the model saw; the rest are re-queued.
   const steeredBlocksRef = useRef<Map<string, string[][]>>(new Map())
   // One waiter per in-flight stream: the queue parks on the promise until
-  // the done/error event for its requestId arrives.
+  // the done/paused/error event for its requestId arrives.
   const streamWaitersRef = useRef<
     Map<
       string,
@@ -139,6 +146,8 @@ export default function KimiWebView({
           dispatched: boolean
           text: string
           steerConsumed: number
+          paused?: boolean
+          iterations?: number
         }) => void
         reject: (error: Error) => void
       }
@@ -459,6 +468,17 @@ export default function KimiWebView({
           text: record.text,
           steerConsumed: event.steerConsumed ?? 0
         })
+      } else if (event.type === 'paused') {
+        // Iteration-budget pause (design doc §6): NOT a failure — the turn
+        // settles with its partial reply and a continuation offer.
+        waiter?.resolve({
+          aborted: false,
+          dispatched: true,
+          paused: true,
+          iterations: event.iterations,
+          text: record.text,
+          steerConsumed: event.steerConsumed ?? 0
+        })
       } else {
         waiter?.reject(new Error(event.message))
       }
@@ -558,7 +578,7 @@ export default function KimiWebView({
   // streams: deltas grow a provisional bubble, and only the completed text
   // persists. Failures re-queue everything that was dispatched.
   const processQueue = useCallback(
-    async (conversationId: string): Promise<void> => {
+    async (conversationId: string, opts?: { resume?: boolean }): Promise<void> => {
       if (processingRef.current.has(conversationId)) {
         // This chat's turn is already running: a new message steers it.
         void pushSteering(conversationId)
@@ -566,13 +586,28 @@ export default function KimiWebView({
       }
       processingRef.current.add(conversationId)
       setActivePasses(new Set(processingRef.current))
+      // A resume consumes main's parked wire state on the first iteration;
+      // later iterations of the same pass are ordinary fresh turns.
+      let resumeNext = opts?.resume === true
+      if (!resumeNext) {
+        // A fresh turn forks the history — main drops the parked
+        // continuation at stream start, so the offer disappears here too.
+        setPausedTurns((prev) => {
+          if (!prev.has(conversationId)) return prev
+          const next = new Map(prev)
+          next.delete(conversationId)
+          return next
+        })
+      }
       let failed = false
       try {
         for (;;) {
           const current = await offlineManager.getConversation(conversationId)
           if (!current) break
           const pending = pendingUserMessages(current)
-          if (pending.length === 0) break
+          // A resume runs without new user messages: main substitutes the
+          // parked wire state for the (empty) history.
+          if (pending.length === 0 && !resumeNext) break
 
           const status = await window.api?.oauthStatus?.()
           const model = status?.selectedModel || status?.models?.[0]?.id
@@ -592,8 +627,11 @@ export default function KimiWebView({
           // skill) rides as system messages; main appends `.rules.md` fresh
           // from disk per request. The history goes through the two-regime
           // assembly (§4.3): full history before the first summary, summary
-          // + everything after it (uncapped) once one exists.
-          const assemblyMessages = buildAssembly(current.messages, runSkillArmedRef.current)
+          // + everything after it (uncapped) once one exists. A resume sends
+          // NO history: main substitutes the parked wire state (§6 pause).
+          const assemblyMessages = resumeNext
+            ? []
+            : buildAssembly(current.messages, runSkillArmedRef.current)
           const requestId = `chat-stream-${Date.now()}-${++streamCounterRef.current}`
           const record = { requestId, text: '', started: false, toolCalls: 0 }
           streamsRef.current.set(conversationId, record)
@@ -604,6 +642,8 @@ export default function KimiWebView({
             dispatched: boolean
             text: string
             steerConsumed: number
+            paused?: boolean
+            iterations?: number
           }>((resolve, reject) => {
             streamWaitersRef.current.set(requestId, { resolve, reject })
           })
@@ -623,7 +663,8 @@ export default function KimiWebView({
               tooling: {
                 chatId: conversationId,
                 buffers: collectToolingBuffers(conversationId)
-              }
+              },
+              ...(resumeNext ? { resume: true } : {})
             })
           } catch (error) {
             // A start that throws must not orphan the parked waiter.
@@ -657,16 +698,22 @@ export default function KimiWebView({
           }
           record.started = true
           setStreamVersion((v) => v + 1)
+          // The resume flag rode the start payload; a later iteration of
+          // this pass (queued messages flushing) is an ordinary fresh turn.
+          resumeNext = false
 
           const sentIds = pending.map((m) => m.id)
           // The messages are on the wire path now: persist 'syncing' so a
           // crash mid-turn is distinguishable from merely queued (the
-          // startup sweep closes such turns, §6.2).
-          await withRecordLock(async () => {
-            const fresh = await offlineManager.getConversation(conversationId)
-            if (!fresh) return
-            await offlineManager.saveConversation(markSyncing(fresh, sentIds))
-          })
+          // startup sweep closes such turns, §6.2). A resume sent no new
+          // messages — nothing to mark.
+          if (sentIds.length > 0) {
+            await withRecordLock(async () => {
+              const fresh = await offlineManager.getConversation(conversationId)
+              if (!fresh) return
+              await offlineManager.saveConversation(markSyncing(fresh, sentIds))
+            })
+          }
 
           // End-of-turn ref cleanup, run INSIDE every settle/revert lock fn
           // (never in the synchronous stretch after it): pushSteering's
@@ -686,6 +733,8 @@ export default function KimiWebView({
             dispatched: boolean
             text: string
             steerConsumed: number
+            paused?: boolean
+            iterations?: number
           }
           try {
             outcome = await outcomePromise
@@ -704,6 +753,56 @@ export default function KimiWebView({
               clearTurnRefs()
             })
             throw error
+          }
+
+          // Iteration-budget pause (design doc §6): the turn's work is
+          // delivered — sent messages and consumed steering settle as
+          // synced, the partial reply persists (the stopped turn's policy:
+          // real model output is kept), and the continuation offer parks.
+          // Unconsumed steering (a push that raced the cap) re-queues and
+          // rides the loop's next iteration as a fresh turn — that forks
+          // the history and drops the parked state, which is coherent: the
+          // racing correction IS the user's newer intent.
+          if (outcome.paused) {
+            const next = await withRecordLock(async () => {
+              const blocks = steeredBlocksRef.current.get(conversationId) ?? []
+              const consumedIds = blocks.slice(0, outcome.steerConsumed).flat()
+              const unconsumedIds = blocks.slice(outcome.steerConsumed).flat()
+              const fresh = await offlineManager.getConversation(conversationId)
+              if (!fresh) return null
+              const updated = settleTurnOutcome(fresh, {
+                sentIds,
+                consumedSteerIds: consumedIds,
+                unconsumedSteerIds: unconsumedIds,
+                reply:
+                  outcome.text.length > 0
+                    ? { id: (Date.now() + 1).toString(), content: outcome.text, now: Date.now() }
+                    : null,
+                now: Date.now()
+              })
+              await offlineManager.saveConversation(updated)
+              clearTurnRefs()
+              return updated
+            })
+            if (next) {
+              setPausedTurns((prev) => {
+                const prior = prev.get(conversationId)
+                const nextMap = new Map(prev)
+                nextMap.set(conversationId, {
+                  rounds: (prior?.rounds ?? 0) + (outcome.iterations ?? 0),
+                  windows: (prior?.windows ?? 0) + 1
+                })
+                return nextMap
+              })
+              if (conversationRef.current?.id === conversationId) {
+                setActiveConversation(next)
+              }
+            }
+            setStreamVersion((v) => v + 1)
+            // No break: the loop re-reads the record — normally no pending
+            // remain and the pass ends; raced steering flushes as a fresh
+            // turn (see above).
+            continue
           }
 
           // Stopped before the request went out (main was still preparing
@@ -1090,6 +1189,10 @@ export default function KimiWebView({
     sendError && (sendError.convId === null || sendError.convId === activeConversation?.id)
       ? sendError
       : null
+  // The continuation offer of THIS chat's paused turn (§6): hidden while
+  // any pass runs for it (a resume in flight re-parks or clears it).
+  const visiblePausedTurn =
+    activeConversation && !queueBusyHere ? pausedTurns.get(activeConversation.id) : undefined
 
   const viewedConvId = activeConversation?.id ?? null
   const lastMessageId = allMessages[allMessages.length - 1]?.id ?? null
@@ -1677,6 +1780,35 @@ export default function KimiWebView({
             {visibleSendError.retryHint && ' Queued messages retry on the next send or reconnect.'}
           </span>
           <button className="send-error-dismiss" onClick={() => setSendError(null)}>
+            ×
+          </button>
+        </div>
+      )}
+
+      {visiblePausedTurn && activeConversation && (
+        <div className="send-error paused-notice" role="status">
+          <span>
+            ⏸ The turn paused at the iteration budget ({visiblePausedTurn.rounds} tool rounds
+            {visiblePausedTurn.windows > 1 ? `, ${visiblePausedTurn.windows} windows` : ''}). The
+            partial reply is saved — continue where it stopped, or send a new message.
+          </span>
+          <button
+            className="paused-continue"
+            onClick={() => void processQueue(activeConversation.id, { resume: true })}
+          >
+            Continue
+          </button>
+          <button
+            className="send-error-dismiss paused-dismiss"
+            aria-label="Dismiss the continuation offer"
+            onClick={() =>
+              setPausedTurns((prev) => {
+                const next = new Map(prev)
+                next.delete(activeConversation.id)
+                return next
+              })
+            }
+          >
             ×
           </button>
         </div>

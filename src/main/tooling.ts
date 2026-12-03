@@ -855,17 +855,24 @@ export interface AgentLoopHooks {
 // appends the assistant message and the dispatched role:tool results and
 // continues; a content round ends the loop. Waiting corrections are
 // delivered between iterations — after the tool results, before the next
-// round — so the model continues the SAME turn with them. Throws on API
-// errors (the round function propagates them) and on the iteration cap —
-// the caller surfaces both as an ordinary send failure. The iteration cap
+// round — so the model continues the SAME turn with them. The iteration cap
 // is the named `turnMaxIterations` budget, not a constant.
+// What a finished agent loop leaves behind. On the iteration cap the loop
+// does NOT throw (design doc 2026-11-29 §6: exhaustion is a pause, not an
+// error) — it returns the full wire state, so the caller can park it and
+// continue the same turn later: resuming is this same function called with
+// the capped convo and a fresh budget window. API errors still throw.
+export type AgentLoopResult =
+  | { kind: 'converged'; content: string }
+  | { kind: 'capped'; convo: unknown[]; iterations: number }
+
 export async function toolAgentLoop(
   streamRound: StreamRoundFn,
   deps: ToolingDeps,
   model: string,
   messages: unknown[],
   hooks: AgentLoopHooks = {}
-): Promise<string> {
+): Promise<AgentLoopResult> {
   const convo: unknown[] = [...messages]
   const maxIterations = Math.max(1, deps.budgets.turnMaxIterations)
   for (let iteration = 0; iteration < maxIterations; iteration++) {
@@ -897,7 +904,7 @@ export async function toolAgentLoop(
       }
       continue
     }
-    return round.content
+    return { kind: 'converged', content: round.content }
   }
-  throw new Error(`The tool loop did not converge in ${String(maxIterations)} iterations`)
+  return { kind: 'capped', convo, iterations: maxIterations }
 }
