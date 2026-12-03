@@ -669,6 +669,44 @@ try {
     )
   }
 
+  // 7c) Run console copy (3.10.8): open an artifact, run a real command in
+  // the panel, then the ⧉ button must land the FULL output on the clipboard
+  // (button → IPC → spool → clipboard — the chain the owner found missing).
+  if (pickItem) {
+    const copyMarker = `e2e-copy-${Date.now()}`
+    const prevClip = await window.evaluate(() => window.api.clipboardRead('text'))
+    try {
+      await window.evaluate(() =>
+        document
+          .querySelector('.artifact-item')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      )
+      await window.waitForSelector('.cm-content', { timeout: 5000 })
+      await window.fill('.run-command-input', `echo ${copyMarker}`)
+      await window.click('.run-start-btn')
+      await window.waitForFunction(
+        (m) => document.querySelector('.run-output')?.textContent?.includes(m),
+        copyMarker,
+        { timeout: 10000 }
+      )
+      await window.click('.run-copy-btn')
+      await window.waitForFunction(
+        () => document.querySelector('.run-copy-btn')?.textContent === '✓',
+        undefined,
+        { timeout: 5000 }
+      )
+      const clip = await window.evaluate(() => window.api.clipboardRead('text'))
+      if (!clip?.value?.includes(copyMarker)) {
+        throw new Error(`clipboard does not hold the run output: ${JSON.stringify(clip)}`)
+      }
+      console.log('[e2e] Run console copy: full output landed on the clipboard')
+    } finally {
+      if (typeof prevClip?.value === 'string') {
+        await window.evaluate((t) => window.api.clipboardWrite('text', t), prevClip.value)
+      }
+    }
+  }
+
   // 7b) External-change invalidation (3.9.1) + save-time guard (3.9.2):
   // with a file open, an outside write to it must show up in the editor
   // after leaving and re-entering the surface (activation revalidation);

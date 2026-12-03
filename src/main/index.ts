@@ -2283,6 +2283,18 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
     } catch {
       spoolStream = null // spool is best-effort; tails still work
     }
+    // The spool survives the run (copy-run-output reads it): the PREVIOUS
+    // run's spool of this chat is what gets cleaned up now.
+    const prevRecord = lastRunByChat.get(chatId)?.at(-1)
+    if (prevRecord?.spoolPath) {
+      try {
+        fs.unlinkSync(prevRecord.spoolPath)
+      } catch {
+        // already gone (temp reaper)
+      }
+      prevRecord.spoolPath = undefined
+    }
+    runRecord.spoolPath = spoolPath
 
     // The unified process registry (design doc §6.1): the panel's restart
     // semantics (stop its own previous process) stay in the runner; the
@@ -2354,11 +2366,9 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
             } catch {
               // workspace unset
             }
-            try {
-              fs.unlinkSync(spoolPath)
-            } catch {
-              // already gone
-            }
+            // The spool is NOT unlinked here: copy-run-output reads it
+            // after the run ends. The chat's next run removes it; the temp
+            // reaper (sweepReapTempHours) covers abandoned ones.
           })
         }
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -2367,6 +2377,43 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
       }
     })
     return { success: true, id }
+  } catch (error) {
+    return { success: false, error: (error as Error).message }
+  }
+})
+
+// Copy the latest run's full output to the clipboard (the console's ⧉
+// button). The display is capped (OUTPUT_MAX_CHARS in the renderer) and the
+// journal keeps only tails, so the authoritative source is the run's spool —
+// kept until the chat's next run — with the `.out/` recording as the
+// fallback when the spool was reaped. Fails honestly when neither exists.
+ipcMain.handle('copy-run-output', async (_, payload: unknown) => {
+  try {
+    const root = getWorkspaceRoot()
+    if (!isRecord(payload)) throw new Error('Invalid payload')
+    const chatId = payload.chatId as string // resolveChatDir below validates it
+    const chatDir = resolveChatDir(root, chatId)
+    const record = lastRunByChat.get(chatId)?.at(-1)
+    if (!record) throw new Error('No runs recorded for this chat in this session')
+    let content: string | null = null
+    let source: 'spool' | 'out' | null = null
+    if (record.spoolPath && fs.existsSync(record.spoolPath)) {
+      content = fs.readFileSync(record.spoolPath, 'utf8')
+      source = 'spool'
+    } else if (record.outputPointer) {
+      const abs = join(chatDir, record.outputPointer)
+      if (fs.existsSync(abs)) {
+        content = fs.readFileSync(abs, 'utf8')
+        source = 'out'
+      }
+    }
+    if (content === null || source === null) {
+      throw new Error(
+        'The run output is no longer recorded (the spool was reaped and no .out/ recording exists)'
+      )
+    }
+    if (!writeClipboard('text', content)) throw new Error('Clipboard write failed')
+    return { success: true, bytes: Buffer.byteLength(content, 'utf8'), source }
   } catch (error) {
     return { success: false, error: (error as Error).message }
   }

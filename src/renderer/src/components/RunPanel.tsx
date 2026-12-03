@@ -73,6 +73,11 @@ export default function RunPanel({
   // the old file's run, and a post-run edit must not rewrite what ran.
   const [lastExit, setLastExit] = useState<RunExit | null>(null)
   const [history, setHistory] = useState<string[]>(() => loadHistory(chatId))
+  // ⧉ copy feedback: null = idle, then ✓/✗ for a moment (the 3.5.5
+  // copy-answer pattern) — a silent copy is indistinguishable from a dead
+  // button, and the timer reset must not wipe a fresh ✗.
+  const [copyState, setCopyState] = useState<{ ok: boolean } | null>(null)
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const runningIdRef = useRef<string | null>(null)
   const runningFileRef = useRef<string | null>(null)
   const runningCommandRef = useRef<string>('')
@@ -235,6 +240,22 @@ export default function RunPanel({
     if (runningIdRef.current) void window.api?.procStop(runningIdRef.current)
   }
 
+  // ⧉ copies the latest run's FULL output: main reads the run's spool (kept
+  // until this chat's next run) or the `.out/` recording — not the capped
+  // display, which drops the head past OUTPUT_MAX_CHARS.
+  const handleCopyOutput = async (): Promise<void> => {
+    const result = await window.api?.copyRunOutput(chatId)
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    setCopyState({ ok: !!result?.success })
+    copyTimerRef.current = setTimeout(() => setCopyState(null), 2000)
+  }
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
+    }
+  }, [])
+
   // Only this file's own run counts: a late exit from another file's run
   // must not leak into the trigger or the attention highlight.
   const exitForFile = lastExit && lastExit.file === currentFile ? lastExit : null
@@ -305,6 +326,21 @@ export default function RunPanel({
           title="AI run.json assistant: while armed, your offline-chat messages carry the run.json authoring instructions, so the AI can write or fix this chat's run.json. Click to arm/disarm."
         >
           AI: run.json
+        </button>
+        <button
+          className="run-copy-btn"
+          onClick={() => void handleCopyOutput()}
+          disabled={chunks.length === 0 && !exitInfo}
+          title="Copy the full output of the latest run to the clipboard — from the run's recording, not the capped display"
+          aria-label={
+            copyState === null
+              ? 'Copy the latest run output'
+              : copyState.ok
+                ? 'Run output copied to the clipboard'
+                : 'Copying the run output failed'
+          }
+        >
+          {copyState === null ? '⧉' : copyState.ok ? '✓' : '✗'}
         </button>
       </div>
 
