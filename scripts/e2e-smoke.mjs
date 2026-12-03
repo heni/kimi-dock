@@ -1093,7 +1093,10 @@ try {
     if (networkOk) {
       await window2.click('.force-offline-toggle')
       await window2.waitForSelector('webview.kimi-webview', { timeout: 15000 })
-      await window2.waitForSelector('.loading-overlay', { state: 'detached', timeout: 30000 })
+      // kimi.ai's full load in a fresh profile measured ~90 s on
+      // 2026-12-03 (was <30 s earlier the same day) — the timeout guards
+      // against a hang, it must not race the site's current weight.
+      await window2.waitForSelector('.loading-overlay', { state: 'detached', timeout: 150000 })
       console.log('[e2e] Offline boot → online: webview loaded, loading overlay detached')
     } else {
       console.log('[e2e] Offline boot → online transition skipped: kimi.ai unreachable')
