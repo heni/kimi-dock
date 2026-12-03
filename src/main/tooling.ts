@@ -99,6 +99,22 @@ export interface ToolingDeps {
   // the slot when the run settles (refusals never reach these).
   onRunSpawned?: (pid: number) => void
   onRunFinished?: () => void
+  // Observability (design doc 2026-11-29 §7): one entry per dispatch — the
+  // forensic record that distinguishes "the model never called" from "the
+  // call failed". Never carries file contents or command output.
+  logTool?: (entry: ToolLogEntry) => void
+}
+
+// One tool dispatch as the service log sees it: which tool, the key
+// argument (path / command / pattern, truncated), how it ended, how long it
+// took and how big the result handed back to the model was.
+export interface ToolLogEntry {
+  name: string
+  arg: string // '-' when the tool takes no key argument
+  outcome: 'ok' | 'refused' | 'error'
+  detail?: string // the refusal/error reason; absent on ok
+  durationMs: number
+  resultBytes: number
 }
 
 // --- tool schemas -------------------------------------------------------------
@@ -198,8 +214,14 @@ const TOOL_RESULT_MAX_CHARS = 32 * 1024
 const cap = (text: string, max: number): string =>
   text.length > max ? `${text.slice(0, max)}\n… [truncated, ${text.length} chars total]` : text
 
-const jsonError = (message: string): string =>
-  cap(JSON.stringify({ error: message }), TOOL_RESULT_MAX_CHARS)
+// A refusal (a policy boundary: hidden classes, the rules gate, quotas, the
+// jail, the precheck, concurrency) is marked on the wire — the dispatcher's
+// log classifies refused vs error by this flag, never by message wording.
+const jsonError = (message: string, kind: 'error' | 'refused' = 'error'): string =>
+  cap(
+    JSON.stringify(kind === 'refused' ? { error: message, refused: true } : { error: message }),
+    TOOL_RESULT_MAX_CHARS
+  )
 
 // --- path policy --------------------------------------------------------------
 
@@ -290,7 +312,7 @@ function buildManifest(deps: ToolingDeps, relDir: string): string {
 function readFileTool(deps: ToolingDeps, relPath: string): string {
   const rel = canonicalWorkspaceRel(deps.chatDir, relPath)
   if (isSnapshotsPath(rel)) {
-    return jsonError('.snapshots/ is the rollback layer — it is not tool-addressable')
+    return jsonError('.snapshots/ is the rollback layer — it is not tool-addressable', 'refused')
   }
   if (isOutPath(rel)) {
     // Pointer contract (RC §5): a registered pointer whose backing file was
@@ -357,7 +379,8 @@ function searchTool(deps: ToolingDeps, pattern: string, relDir: string): string 
   // a budget) is the P1 monitor's job, design doc §4.
   if (/\([^)]*[+*][^)]*\)[)]*[+*?{]/.test(pattern)) {
     return jsonError(
-      'pattern refused: nested quantifiers like (x+)+ can hang the search — simplify it or split into two searches'
+      'pattern refused: nested quantifiers like (x+)+ can hang the search — simplify it or split into two searches',
+      'refused'
     )
   }
   let regex: RegExp
@@ -440,19 +463,24 @@ function searchTool(deps: ToolingDeps, pattern: string, relDir: string): string 
 function writeTool(deps: ToolingDeps, relPath: string, content: string): string {
   const rel = canonicalWorkspaceRel(deps.chatDir, relPath)
   if (isSnapshotsPath(rel)) {
-    return jsonError('writing into .snapshots/ is always refused (rollback layer)')
+    return jsonError('writing into .snapshots/ is always refused (rollback layer)', 'refused')
   }
   if (isOutPath(rel)) {
-    return jsonError('writing into .out/ is always refused — it holds machine-written outputs only')
+    return jsonError(
+      'writing into .out/ is always refused — it holds machine-written outputs only',
+      'refused'
+    )
   }
   if (isRulesPath(rel) && !RULES_MENTION_RE.test(deps.turnUserText)) {
     return jsonError(
-      '.rules.md holds the chat rules — the user changes them via the header control; ask the user when a rules change is needed'
+      '.rules.md holds the chat rules — the user changes them via the header control; ask the user when a rules change is needed',
+      'refused'
     )
   }
   if (deps.buffers.has(rel)) {
     return jsonError(
-      `${rel} has unsaved changes in the user's editor. Ask the user to save (Ctrl+S) or discard them, then retry the write.`
+      `${rel} has unsaved changes in the user's editor. Ask the user to save (Ctrl+S) or discard them, then retry the write.`,
+      'refused'
     )
   }
   // Pre-write quota for initiated service writes (design doc §8 rule 1):
@@ -460,7 +488,7 @@ function writeTool(deps: ToolingDeps, relPath: string, content: string): string 
   // the write — machine layers are write-then-enforce instead.
   if (isToolsPath(rel)) {
     const quota = deps.checkServiceWrite?.(rel, Buffer.byteLength(content, 'utf8')) ?? null
-    if (quota !== null) return jsonError(quota)
+    if (quota !== null) return jsonError(quota, 'refused')
   }
   // A brand-new chat has no directory yet: create the confined root before
   // the realpath confinement, which would throw ENOENT on a missing dir.
@@ -490,12 +518,12 @@ async function runTool(
   timeoutSec: number | undefined
 ): Promise<string> {
   const refusal = runRefusalReason(cmd, deps.jailUsable)
-  if (refusal !== null) return jsonError(refusal)
+  if (refusal !== null) return jsonError(refusal, 'refused')
   // Global concurrency (design doc §6.1): one registry for the tool `run`
   // and the run panel; per-chat seriality is structural (a chat's agent loop
   // dispatches one run at a time).
   const gateRefusal = deps.runGate?.() ?? null
-  if (gateRefusal !== null) return jsonError(gateRefusal)
+  if (gateRefusal !== null) return jsonError(gateRefusal, 'refused')
   if (!fs.existsSync(deps.chatDir)) {
     return jsonError(
       'the chat directory does not exist yet — nothing to run against; create a file first'
@@ -587,7 +615,7 @@ const asTimeout = (value: unknown, maxSec: number): number | undefined =>
 
 // Tool errors are returned as JSON content, never thrown: the model reads
 // them and can correct itself (wrong path, no runs yet, refusal boundary).
-export async function dispatchToolingTool(
+async function dispatchToolingToolInner(
   deps: ToolingDeps,
   name: unknown,
   argsJson: unknown
@@ -601,7 +629,10 @@ export async function dispatchToolingTool(
       case 'read': {
         const relPath = asString(args.path) ?? '.'
         if (isSnapshotsPath(canonicalWorkspaceRel(deps.chatDir, relPath))) {
-          return jsonError('.snapshots/ is the rollback layer — it is not tool-addressable')
+          return jsonError(
+            '.snapshots/ is the rollback layer — it is not tool-addressable',
+            'refused'
+          )
         }
         // Directory vs file by what's actually on disk; a buffered path is
         // a file even before it exists on disk.
@@ -672,6 +703,97 @@ export async function dispatchToolingTool(
   } catch (error) {
     return jsonError((error as Error).message)
   }
+}
+
+// --- dispatch logging ----------------------------------------------------------
+
+// The key argument that identifies the call in one log line: the path for
+// read/write, the command for run, the pattern for search; '-' when the
+// tool takes none (get_run_output, tooling_rules) or the args never parsed.
+const LOG_ARG_MAX_CHARS = 100
+
+function toolLogArg(name: unknown, args: Record<string, unknown>): string {
+  let raw: unknown
+  switch (name) {
+    case 'read':
+      raw = asString(args.path) ?? '.' // the dispatcher's default: the root manifest
+      break
+    case 'write':
+      raw = args.path
+      break
+    case 'run':
+      raw = args.cmd
+      break
+    case 'search':
+      raw = args.pattern
+      break
+    default:
+      raw = undefined
+  }
+  const text = typeof raw === 'string' && raw.length > 0 ? raw : '-'
+  return text.length > LOG_ARG_MAX_CHARS ? `${text.slice(0, LOG_ARG_MAX_CHARS)}…` : text
+}
+
+// The outcome of a dispatch, read off the result the model got: a JSON
+// object with an `error` field is a failure — `refused` when the policy
+// marker is set (jsonError's kind), a plain error otherwise. Anything else
+// — plain text (read's header+content) or JSON without `error` — is a
+// success. A capped error line is not parseable JSON; the prefix check
+// keeps it classified as a failure.
+function classifyToolResult(result: string): { outcome: ToolLogEntry['outcome']; detail?: string } {
+  try {
+    const parsed: unknown = JSON.parse(result)
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const record = parsed as Record<string, unknown>
+      if (typeof record.error === 'string') {
+        return record.refused === true
+          ? { outcome: 'refused', detail: record.error }
+          : { outcome: 'error', detail: record.error }
+      }
+    }
+  } catch {
+    if (result.startsWith('{"error":')) {
+      return { outcome: 'error', detail: result }
+    }
+  }
+  return { outcome: 'ok' }
+}
+
+const LOG_DETAIL_MAX_CHARS = 200
+
+// The single funnel every tool call passes through: dispatch, then report
+// one entry. The args are parsed a second time here (the inner dispatch
+// parses its own copy) so the logging stays a wrapper with the dispatch
+// untouched. A logging failure must never break the tool call — the same
+// contract the log sink itself keeps.
+export async function dispatchToolingTool(
+  deps: ToolingDeps,
+  name: unknown,
+  argsJson: unknown
+): Promise<string> {
+  const startedAt = Date.now()
+  const result = await dispatchToolingToolInner(deps, name, argsJson)
+  if (deps.logTool) {
+    try {
+      const parsedArgs = parseArgs(argsJson)
+      const verdict = classifyToolResult(result)
+      const detail =
+        verdict.detail !== undefined && verdict.detail.length > LOG_DETAIL_MAX_CHARS
+          ? `${verdict.detail.slice(0, LOG_DETAIL_MAX_CHARS)}…`
+          : verdict.detail
+      deps.logTool({
+        name: typeof name === 'string' ? name : String(name),
+        arg: typeof parsedArgs === 'string' ? '-' : toolLogArg(name, parsedArgs),
+        outcome: verdict.outcome,
+        ...(detail !== undefined ? { detail } : {}),
+        durationMs: Date.now() - startedAt,
+        resultBytes: Buffer.byteLength(result, 'utf8')
+      })
+    } catch {
+      // observability is never a failure path of the tool itself
+    }
+  }
+  return result
 }
 
 // --- streamed tool_calls assembly --------------------------------------------
