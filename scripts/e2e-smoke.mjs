@@ -153,7 +153,12 @@ let originalSettingsRaw = null
 // Setup and both app launches live inside the try: the finally removes the
 // fixture/seeder dirs and closes whatever launched, on any failure path.
 try {
-  let launchArgs = ['.']
+  // Pin the X11 backend (XWayland under a Wayland session, a no-op under
+  // X11): Wayland gates clipboard writes on compositor activation, which a
+  // synthetic-input e2e window loses mid-suite — the clipboard steps then
+  // read back the compositor's content instead of the app's write (the
+  // write reports success regardless). X11 selections are ungated.
+  let launchArgs = ['.', '--ozone-platform=x11']
   if (!live) {
     fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-e2e-profile-'))
     const workspaceDir = path.join(fixtureDir, 'workspace')
@@ -206,7 +211,7 @@ try {
       })
     })
     if (seederExit !== 0) throw new Error(`seeder app exited with code ${String(seederExit)}`)
-    launchArgs = ['.', `--user-data-dir=${fixtureDir}`]
+    launchArgs = ['.', '--ozone-platform=x11', `--user-data-dir=${fixtureDir}`]
     console.log('[e2e] Hermetic profile seeded:', fixtureDir)
   }
 
@@ -491,9 +496,11 @@ try {
       await window.waitForSelector('.conversation-sidebar', { state: 'detached', timeout: 5000 })
       await window.click('.axis-counter.context')
       await window.waitForSelector('.settings-modal', { timeout: 5000 })
-      if (!(await window.isVisible('.budgets-section'))) {
+      // The modal shell renders before the Resource Limits section: wait
+      // for the section itself — a one-shot isVisible races the tab render.
+      await window.waitForSelector('.budgets-section', { timeout: 5000 }).catch(() => {
         throw new Error('counter click did not open Settings → Resource Limits')
-      }
+      })
       await window.click('.settings-modal .close-btn')
       await window.waitForSelector('.settings-modal', { state: 'detached', timeout: 5000 })
     } else {
@@ -559,7 +566,7 @@ try {
   console.log('[e2e] Editor surface shown:', editorState)
   await window.screenshot({ path: `${SHOTS}/04-editor.png` })
 
-  // The profile's workspace and its first real directory — step 7b reads
+  // The profile's workspace and its first real directory — step 7c reads
   // the same values.
   const settingsForWs = await window.evaluate(() => window.api.getSettings())
   const workspaceRoot = settingsForWs?.workspaceRoot
@@ -669,7 +676,96 @@ try {
     )
   }
 
-  // 7b) External-change invalidation (3.9.1) + save-time guard (3.9.2):
+  // 7b) Run console copy (3.10.8): open an artifact, run a real command in
+  // the panel, then the ⧉ button must land the FULL output on the clipboard
+  // (button → IPC → spool → clipboard — the chain the owner found missing).
+  // The spool-retention pin rides the same setup: the first run's spool
+  // survives its exit, and the chat's next run removes it.
+  if (pickItem) {
+    const copyMarker = `e2e-copy-${Date.now()}`
+    // clipboardRead('text') answers '' (not null) when no text layer exists —
+    // snapshot every layer the bridge can restore instead.
+    const prevClip = {
+      text: (await window.evaluate(() => window.api.clipboardRead('text')))?.value,
+      html: (await window.evaluate(() => window.api.clipboardRead('html')))?.value,
+      image: (await window.evaluate(() => window.api.clipboardRead('image')))?.value
+    }
+    const spoolNames = () =>
+      fs.readdirSync(os.tmpdir()).filter((n) => n.startsWith('kimi-dock-spool-'))
+    const spoolsBefore = new Set(spoolNames())
+    try {
+      await window.evaluate(() =>
+        document
+          .querySelector('.artifact-item')
+          ?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      )
+      await window.waitForSelector('.cm-content', { timeout: 5000 })
+      await window.fill('.run-command-input', `echo ${copyMarker}`)
+      await window.click('.run-start-btn')
+      await window.waitForFunction(
+        (m) => document.querySelector('.run-output')?.textContent?.includes(m),
+        copyMarker,
+        { timeout: 10000 }
+      )
+      // The ⧉ button enables only once the run has ended (no full output
+      // mid-run): the start button's return marks the exit processed.
+      await window.waitForSelector('.run-start-btn', { timeout: 5000 })
+      await window.click('.run-copy-btn')
+      await window.waitForFunction(
+        () => document.querySelector('.run-copy-btn')?.textContent === '✓',
+        undefined,
+        { timeout: 5000 }
+      )
+      const clip = await window.evaluate(() => window.api.clipboardRead('text'))
+      if (!clip?.value?.includes(copyMarker)) {
+        throw new Error(`clipboard does not hold the run output: ${JSON.stringify(clip)}`)
+      }
+      console.log('[e2e] Run console copy: full output landed on the clipboard')
+
+      // Spool retention: the first run's spool is on disk after its exit…
+      const firstRunSpools = spoolNames().filter((n) => !spoolsBefore.has(n))
+      if (firstRunSpools.length === 0) {
+        throw new Error('the first run left no spool file in the temp dir')
+      }
+      // …and the chat's next run removes it (proc-start unlinks before the
+      // spawn, so the marker appearing in the console is a race-free proof).
+      // Attribution is by disappearance, not by name: the temp dir is
+      // shared, so a foreign Kimi Dock instance may add its own spools to
+      // the window — those are warned about, not failed on.
+      const secondMarker = `e2e-copy2-${Date.now()}`
+      await window.fill('.run-command-input', `echo ${secondMarker}`)
+      await window.click('.run-start-btn')
+      await window.waitForFunction(
+        (m) => document.querySelector('.run-output')?.textContent?.includes(m),
+        secondMarker,
+        { timeout: 10000 }
+      )
+      const survivors = firstRunSpools.filter((n) => fs.existsSync(path.join(os.tmpdir(), n)))
+      if (survivors.length === firstRunSpools.length) {
+        throw new Error(`the previous run's spool survived the next run: ${survivors.join(', ')}`)
+      }
+      if (survivors.length > 0) {
+        console.log(
+          `[e2e] Run console copy: ignoring ${survivors.length} foreign spool(s): ${survivors.join(', ')}`
+        )
+      }
+      console.log('[e2e] Run console copy: the next run removed the previous spool')
+    } finally {
+      // The bridge writes one format per call and every write replaces the
+      // whole clipboard, so a multi-layer original restores richest-layer
+      // only (step 5 documents the same limitation). '' means "no text
+      // layer" — writing it back would clobber a non-text clipboard.
+      if (typeof prevClip.image === 'string') {
+        await window.evaluate((d) => window.api.clipboardWrite('image', d), prevClip.image)
+      } else if (typeof prevClip.html === 'string') {
+        await window.evaluate((h) => window.api.clipboardWrite('html', h), prevClip.html)
+      } else if (typeof prevClip.text === 'string' && prevClip.text !== '') {
+        await window.evaluate((t) => window.api.clipboardWrite('text', t), prevClip.text)
+      }
+    }
+  }
+
+  // 7c) External-change invalidation (3.9.1) + save-time guard (3.9.2):
   // with a file open, an outside write to it must show up in the editor
   // after leaving and re-entering the surface (activation revalidation);
   // the draft-conflict lifecycle (banner → Keep → suppression re-arm →

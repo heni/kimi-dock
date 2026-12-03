@@ -34,6 +34,11 @@ export interface LastRun {
   // Workspace-relative pointer into `.out/` when the full output spilled
   // there (design doc §4 get_run_output); read it with the ordinary read.
   outputPointer?: string
+  // Session-only: the run's output spool in the temp dir. Kept until the
+  // chat's next run (or the temp reaper) so the full output — up to
+  // runMaxOutputBytes — stays copyable after the process ends: the console
+  // display is capped and the journal keeps only tails. Never persisted.
+  spoolPath?: string
 }
 
 // What `read` saw. The source matters: an unsaved editor buffer is the

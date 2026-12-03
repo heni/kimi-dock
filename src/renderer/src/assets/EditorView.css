@@ -449,6 +449,29 @@
   background: rgba(76, 175, 80, 0.15);
 }
 
+.run-copy-btn {
+  height: 22px;
+  min-width: 26px;
+  padding: 0 6px;
+  border-radius: 11px;
+  border: 1px solid #444;
+  background: none;
+  color: #aaa;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.run-copy-btn:hover:not(:disabled) {
+  border-color: #81c784;
+  color: #fff;
+}
+
+.run-copy-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .run-ask-btn {
   height: 22px;
   padding: 0 8px;
@@ -557,6 +580,9 @@
   padding: 8px 12px;
   font-family: 'JetBrains Mono', 'Fira Code', Consolas, monospace;
   font-size: 12px;
+  /* body is user-select: none — the output must stay selectable so a run's
+     stdout/stderr can be grabbed by hand as well as via the ⧉ button. */
+  user-select: text;
 }
 
 .run-output-empty {

@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.8] - 2026-12-03
+
+### Added
+
+- **Copy the run console's output** (owner report: stdout/stderr was
+  display-only — the global `user-select: none` blocked even manual
+  selection): a ⧉ button in the run panel header copies the latest run's
+  FULL output to the clipboard via a new `copy-run-output` IPC. Main reads
+  the run's spool — now kept until the chat's next run instead of being
+  unlinked at process exit (the temp reaper covers abandoned ones) — or
+  the `.out/` recording when the spool was reaped, and fails honestly when
+  neither exists. The display stays capped (100K chars); the copied text
+  is the authoritative recording, with ✓/✗ feedback per the 3.5.5 copy
+  pattern. `.run-output` is `user-select: text`, so manual selection works
+  too. The e2e suite pins the whole chain (run `echo` → ⧉ → clipboard).
+
 ## [3.10.7] - 2026-12-02
 
 ### Fixed
