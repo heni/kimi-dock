@@ -171,8 +171,14 @@ try {
     // Token-less OAuth state: the legacy-userData migration imports
     // kimi-code.json only when the target is absent, so seeding an empty
     // one keeps the hermetic profile deterministically logged out even on
-    // a host whose legacy dir holds a session.
+    // a host whose legacy dir holds a session. The migration's other four
+    // targets are pre-seeded too — nothing from the host's legacy profile
+    // (device id, window geometry, legacy conversations) leaks into the
+    // fixture; step 1 pins the isolation.
     fs.writeFileSync(path.join(fixtureDir, 'kimi-code.json'), '{}')
+    fs.writeFileSync(path.join(fixtureDir, 'device_id'), 'e2e-fixture-device')
+    fs.writeFileSync(path.join(fixtureDir, 'window-state.json'), '{}')
+    fs.writeFileSync(path.join(fixtureDir, 'conversations.json'), '[]')
     seederAppDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kimi-e2e-seeder-'))
     fs.writeFileSync(path.join(seederAppDir, 'main.js'), SEEDER_MAIN)
     fs.writeFileSync(path.join(seederAppDir, 'seed.html'), SEEDER_HTML)
@@ -234,6 +240,18 @@ try {
   settingsFile = path.join(userDataPath, 'settings.json')
   originalSettingsRaw = fs.existsSync(settingsFile) ? fs.readFileSync(settingsFile, 'utf-8') : null
   const savedSettings = originalSettingsRaw ? JSON.parse(originalSettingsRaw) : {}
+
+  // 1b) Legacy-migration isolation (hermetic): the fixture pre-seeds every
+  // legacy-migration target with inert content, so the boot must not have
+  // imported anything from the host's legacy profile. device_id is the
+  // witness: the migration copies it only when the target is absent.
+  if (!live) {
+    const deviceId = fs.readFileSync(path.join(fixtureDir, 'device_id'), 'utf-8')
+    if (deviceId !== 'e2e-fixture-device') {
+      throw new Error(`legacy migration imported into the fixture profile (device_id=${deviceId})`)
+    }
+    console.log('[e2e] Legacy-migration isolation: fixture stubs untouched')
+  }
 
   // Steps 2+ expect the webview surface: leave forced-offline mode if the
   // profile was saved with it (restored by the outer finally).
