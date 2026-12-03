@@ -2149,11 +2149,30 @@ function journalMaxRuns(): number {
   return resolveBudgets(loadSettings().budgets).values['journalMaxRuns'] as number
 }
 
+// Unlink a run's output spool and clear the field. Best-effort: the temp
+// reaper may have beaten us to it.
+function removeRunSpool(run: LastRun): void {
+  if (!run.spoolPath) return
+  try {
+    fs.unlinkSync(run.spoolPath)
+  } catch {
+    // already gone (temp reaper)
+  }
+  run.spoolPath = undefined
+}
+
 function pushRunRecord(chatId: string, run: LastRun): void {
   const ring = lastRunByChat.get(chatId) ?? []
   ring.push(run)
   const cap = Math.max(1, journalMaxRuns())
-  while (ring.length > cap) ring.shift()
+  while (ring.length > cap) {
+    // An evicted record takes its spool with it — once it leaves the ring
+    // nothing can reach the file anymore. A LIVE record keeps its spool:
+    // its exit may still offload the truncated output to `.out/`; the
+    // unreachable file leaks to the temp reaper, the safer trade-off.
+    const evicted = ring.shift()
+    if (evicted && evicted.endedAt !== null) removeRunSpool(evicted)
+  }
   lastRunByChat.set(chatId, ring)
 }
 
@@ -2261,6 +2280,15 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
       stderrTail: '',
       endedAt: null
     }
+    // The spool survives the run (copy-run-output reads it), so the chat's
+    // NEXT run is what cleans up the earlier spools — ring-wide, because
+    // tool `run` records interleave between panel runs and a spool sitting
+    // behind one would otherwise leak until the temp reaper. A still-live
+    // record keeps its spool: its own exit finalizes it, and the console
+    // may still be copying it.
+    for (const prev of lastRunByChat.get(chatId) ?? []) {
+      if (prev.endedAt !== null) removeRunSpool(prev)
+    }
     pushRunRecord(chatId, runRecord)
 
     // Output spool (design doc 2026-11-28 §4 get_run_output): the run's
@@ -2282,17 +2310,6 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
       spoolStream = fs.createWriteStream(spoolPath, { flags: 'w' })
     } catch {
       spoolStream = null // spool is best-effort; tails still work
-    }
-    // The spool survives the run (copy-run-output reads it): the PREVIOUS
-    // run's spool of this chat is what gets cleaned up now.
-    const prevRecord = lastRunByChat.get(chatId)?.at(-1)
-    if (prevRecord?.spoolPath) {
-      try {
-        fs.unlinkSync(prevRecord.spoolPath)
-      } catch {
-        // already gone (temp reaper)
-      }
-      prevRecord.spoolPath = undefined
     }
     runRecord.spoolPath = spoolPath
 
@@ -2382,8 +2399,8 @@ ipcMain.handle('proc-start', async (_, payload: unknown) => {
   }
 })
 
-// Copy the latest run's full output to the clipboard (the console's ⧉
-// button). The display is capped (OUTPUT_MAX_CHARS in the renderer) and the
+// Copy the latest panel run's full output to the clipboard (the console's
+// ⧉ button). The display is capped (OUTPUT_MAX_CHARS in the renderer) and the
 // journal keeps only tails, so the authoritative source is the run's spool —
 // kept until the chat's next run — with the `.out/` recording as the
 // fallback when the spool was reaped. Fails honestly when neither exists.
@@ -2393,8 +2410,14 @@ ipcMain.handle('copy-run-output', async (_, payload: unknown) => {
     if (!isRecord(payload)) throw new Error('Invalid payload')
     const chatId = payload.chatId as string // resolveChatDir below validates it
     const chatDir = resolveChatDir(root, chatId)
-    const record = lastRunByChat.get(chatId)?.at(-1)
-    if (!record) throw new Error('No runs recorded for this chat in this session')
+    // The newest PANEL run: tool `run` records share the ring but never
+    // render in the console, so the latest record overall may not be the
+    // run whose output is on screen.
+    const record = lastRunByChat
+      .get(chatId)
+      ?.filter((r) => r.source !== 'tool')
+      .at(-1)
+    if (!record) throw new Error('No panel run recorded for this chat in this session')
     let content: string | null = null
     let source: 'spool' | 'out' | null = null
     if (record.spoolPath && fs.existsSync(record.spoolPath)) {

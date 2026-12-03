@@ -75,8 +75,9 @@ export default function RunPanel({
   const [history, setHistory] = useState<string[]>(() => loadHistory(chatId))
   // ⧉ copy feedback: null = idle, then ✓/✗ for a moment (the 3.5.5
   // copy-answer pattern) — a silent copy is indistinguishable from a dead
-  // button, and the timer reset must not wipe a fresh ✗.
-  const [copyState, setCopyState] = useState<{ ok: boolean } | null>(null)
+  // button, and the timer reset must not wipe a fresh ✗. The failure keeps
+  // main's reason so the title can say WHAT failed (ui-design §5).
+  const [copyState, setCopyState] = useState<{ ok: boolean; error?: string } | null>(null)
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const runningIdRef = useRef<string | null>(null)
   const runningFileRef = useRef<string | null>(null)
@@ -246,7 +247,7 @@ export default function RunPanel({
   const handleCopyOutput = async (): Promise<void> => {
     const result = await window.api?.copyRunOutput(chatId)
     if (copyTimerRef.current) clearTimeout(copyTimerRef.current)
-    setCopyState({ ok: !!result?.success })
+    setCopyState({ ok: !!result?.success, error: result?.error })
     copyTimerRef.current = setTimeout(() => setCopyState(null), 2000)
   }
 
@@ -298,6 +299,16 @@ export default function RunPanel({
       ? 'Ask AI — it can create this chat’s first artifact (the directory appears on the first write)'
       : 'Ask AI about this run in the chat'
 
+  // A failed copy says why in the title (the ✗ alone is not a diagnosis);
+  // mid-run there is no full output yet — the spool is still growing — so
+  // the button stays disabled until the run ends.
+  const copyTitle =
+    copyState && !copyState.ok && copyState.error
+      ? copyState.error
+      : runningId !== null
+        ? 'Copy the full output — available when the run ends'
+        : "Copy the full output of the latest run to the clipboard — from the run's recording, not the capped display"
+
   return (
     <div className="run-panel">
       <div className="run-panel-header">
@@ -330,8 +341,8 @@ export default function RunPanel({
         <button
           className="run-copy-btn"
           onClick={() => void handleCopyOutput()}
-          disabled={chunks.length === 0 && !exitInfo}
-          title="Copy the full output of the latest run to the clipboard — from the run's recording, not the capped display"
+          disabled={runningId !== null || (chunks.length === 0 && !exitInfo)}
+          title={copyTitle}
           aria-label={
             copyState === null
               ? 'Copy the latest run output'
