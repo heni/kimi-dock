@@ -48,6 +48,7 @@ import {
   StreamedRound,
   StreamRoundFn,
   assembleToolCalls,
+  applyResumeStart,
   toolAgentLoop,
   measureToolSchemasChars,
   turnUserTextFromBody,
@@ -1571,8 +1572,7 @@ async function runChatStream(
       pausedLoops.set(chatId, {
         convo: loopResult.convo,
         model: body.model as string,
-        turnUserText: tooling.turnUserText,
-        pausedAt: Date.now()
+        turnUserText: tooling.turnUserText
       })
       logService(
         'stream',
@@ -1629,10 +1629,11 @@ async function runChatStream(
 // §6): the full wire convo of a capped turn, kept for a continuation.
 // Session-only (like the run journal): an app restart forfeits the
 // continuation — the persisted partial reply stays. One entry per chat.
-const pausedLoops = new Map<
-  string,
-  { convo: unknown[]; model: string; turnUserText: string; pausedAt: number }
->()
+// Dismissing the renderer's offer clears only that offer — no IPC reaches
+// back here — so the entry stays parked until the next fresh start in this
+// chat or the app's quit; it is unreachable (the renderer holds the only
+// resume trigger) and session-only by design.
+const pausedLoops = new Map<string, { convo: unknown[]; model: string; turnUserText: string }>()
 
 ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
   if (!isRecord(payload)) {
@@ -1677,9 +1678,13 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
     // A continuation (design doc §6 pause): the wire state parked at the
     // iteration cap replaces the body — the renderer never sees tool
     // messages, so it cannot rebuild them. The parked entry is consumed by
-    // the resume (a new cap re-parks it); a fresh turn forks the history
-    // and drops the parked state.
+    // the resume (a new cap re-parks it; a context-gate refusal below
+    // re-parks it untouched); a fresh turn forks the history and drops the
+    // parked state.
     let pausedTurnUserText: string | null = null
+    // The consumed parked entry, kept for the context-gate refusal below:
+    // a refused resume re-parks it instead of forfeiting the continuation.
+    let resumeEntry: { convo: unknown[]; model: string; turnUserText: string } | null = null
     if (payload.resume === true) {
       const paused = pausedLoops.get(chatId)
       if (!paused) {
@@ -1691,9 +1696,11 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
         }
       }
       pausedLoops.delete(chatId)
-      payload.body.messages = paused.convo
-      payload.body.model = paused.model
-      pausedTurnUserText = paused.turnUserText
+      resumeEntry = paused
+      pausedTurnUserText = applyResumeStart(
+        payload.body as { model: unknown; messages: unknown },
+        paused
+      )
       logService('stream', `resume chat=${chatId}: continuing the parked turn`)
     } else {
       pausedLoops.delete(chatId)
@@ -1719,13 +1726,22 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
         'context',
         `gate refusal chat=${String(payload.tooling.chatId)}: ${String(gate.usedChars)}/${String(gate.budgetChars)} chars (≈${String(estimated)} tokens)`
       )
+      // A refused resume does not forfeit the continuation: the parked
+      // entry goes back, so raising the context budget and pressing
+      // Continue again still works (the renderer's offer stays valid).
+      if (resumeEntry) {
+        pausedLoops.set(chatId, resumeEntry)
+      }
       return {
         success: false,
         code: 'context_exceeded',
         error:
           `This conversation no longer fits the model's context window (≈${estimated.toLocaleString('en-US')} estimated tokens, ` +
           `${gate.usedChars.toLocaleString('en-US')} of ${gate.budgetChars.toLocaleString('en-US')} characters). ` +
-          `Start a new chat — the ✨ button can carry the task over — export the transcript, or delete some of your messages.`
+          `Start a new chat — the ✨ button can carry the task over — export the transcript, or delete some of your messages.` +
+          (resumeEntry
+            ? ' The paused turn is still parked — raise the context budget in Settings and press Continue again, or dismiss the continuation.'
+            : '')
       }
     }
     // The user message that started THIS turn — the deterministic gate

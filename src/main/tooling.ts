@@ -590,6 +590,23 @@ export function turnUserTextFromBody(messages: unknown[]): string {
   return ''
 }
 
+// A continuation after an iteration-budget pause (design doc 2026-11-29
+// §6): the wire state parked at the cap replaces the request body — the
+// renderer never sees tool messages, so it cannot rebuild them. The parked
+// model wins over the body's: the continuation runs on the model the turn
+// started with. Returns the PARKED turn-starting user text, which stays
+// the rules-gate anchor even when the convo's last user message is a
+// mid-turn steering block; the parked convo already carries the rules note
+// from the turn's start, so the caller must not re-apply it.
+export function applyResumeStart(
+  body: { model: unknown; messages: unknown },
+  parked: { convo: unknown[]; model: string; turnUserText: string }
+): string {
+  body.messages = parked.convo
+  body.model = parked.model
+  return parked.turnUserText
+}
+
 // --- dispatch -----------------------------------------------------------------
 
 function parseArgs(argsJson: unknown): Record<string, unknown> | string {

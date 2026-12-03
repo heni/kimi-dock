@@ -14,6 +14,7 @@ import path from 'node:path'
 import {
   dispatchToolingTool,
   assembleToolCalls,
+  applyResumeStart,
   toolAgentLoop,
   TOOLING_TOOLS,
   measureToolSchemasChars
@@ -553,6 +554,50 @@ test('a capped loop resumes from its convo and converges — the tool work is no
   assert.deepEqual(resumed, { kind: 'converged', content: 'finished after the pause' })
   assert.equal(seen.length, 1, 'no round is re-run')
   assert.equal(seen[0].messages.length, 5, 'the resume round carries the whole paused state')
+})
+
+// --- cycle-2 findings (resume substitution) -----------------------------------
+
+test('applyResumeStart replaces the body with the parked wire state and returns the parked anchor', () => {
+  const convo = [
+    { role: 'system', content: 'layer' },
+    { role: 'user', content: 'fix the bug' },
+    { role: 'assistant', content: 'working on it' }
+  ]
+  const body = { model: 'fresh-model', messages: [{ role: 'user', content: 'ignored' }] }
+  const parked = { convo, model: 'parked-model', turnUserText: 'fix the bug' }
+  const anchor = applyResumeStart(body, parked)
+  assert.equal(anchor, 'fix the bug')
+  assert.equal(body.messages, convo, 'the parked convo replaces the body history by identity')
+  assert.equal(body.model, 'parked-model', 'the continuation runs on the turn-starting model')
+})
+
+test('applyResumeStart keeps the PARKED anchor even when the convo ends in a steering block', () => {
+  // The convo's last user message may be a mid-turn steering block; the
+  // rules-gate anchor must stay the turn-starting text parked at the cap,
+  // never recomputed from the convo.
+  const convo = [
+    { role: 'user', content: 'start the turn' },
+    { role: 'user', content: 'steering: also update the docs' }
+  ]
+  const body = { model: 'm', messages: [] }
+  const anchor = applyResumeStart(body, { convo, model: 'm', turnUserText: 'start the turn' })
+  assert.equal(anchor, 'start the turn')
+})
+
+test('applyResumeStart returns a convo whose system message already carries the rules note unchanged', () => {
+  // A resumed turn skips applyChatRules in main: the parked wire state
+  // already carries the rules note from the turn's start, and re-applying
+  // would duplicate it. Pinned by string equality — the substitution must
+  // not touch the contents.
+  const noted = 'layer\n\n# Chat rules\n\n- be terse'
+  const convo = [
+    { role: 'system', content: noted },
+    { role: 'user', content: 'go' }
+  ]
+  const body = { model: 'm', messages: [] }
+  applyResumeStart(body, { convo, model: 'm', turnUserText: 'go' })
+  assert.equal(body.messages[0].content, noted)
 })
 
 test('the loop propagates round errors', async () => {

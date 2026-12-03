@@ -114,12 +114,13 @@ export default function KimiWebView({
     retryHint?: boolean
   } | null>(null)
   // Iteration-budget pauses (design doc 2026-11-29 §6): per chat, the
-  // continuation offer parked after a capped turn — total tool rounds and
-  // budget windows so far. Session-only, mirroring main's parked wire
-  // state; a fresh send in the chat or a resume consumes it.
-  const [pausedTurns, setPausedTurns] = useState<Map<string, { rounds: number; windows: number }>>(
-    new Map()
-  )
+  // continuation offer parked after a capped turn — total tool rounds so
+  // far and whether a partial reply was persisted. Session-only, mirroring
+  // main's parked wire state; a fresh send in the chat or a resume
+  // consumes it.
+  const [pausedTurns, setPausedTurns] = useState<
+    Map<string, { rounds: number; hasReply: boolean }>
+  >(new Map())
   // The per-chat stream runtime: the provisional bubble's text mirrors the
   // viewed chat's record here; streamVersion bumps on every stream event so
   // the render path re-reads the refs (deltas arrive outside React's render
@@ -589,13 +590,16 @@ export default function KimiWebView({
       // A resume consumes main's parked wire state on the first iteration;
       // later iterations of the same pass are ordinary fresh turns.
       let resumeNext = opts?.resume === true
-      if (!resumeNext) {
-        // A fresh turn forks the history — main drops the parked
-        // continuation at stream start, so the offer disappears here too.
+      // The continuation offer dies on every TERMINAL turn path except the
+      // pause itself: a converged, failed, stopped or undeliverable turn
+      // leaves nothing to continue. The paused settle is the one path that
+      // must NOT clear first — it re-sets the offer with accumulation, and
+      // a clear queued before that set would empty the accumulation's prev.
+      const clearPausedOffer = (convId: string): void => {
         setPausedTurns((prev) => {
-          if (!prev.has(conversationId)) return prev
+          if (!prev.has(convId)) return prev
           const next = new Map(prev)
-          next.delete(conversationId)
+          next.delete(convId)
           return next
         })
       }
@@ -608,6 +612,20 @@ export default function KimiWebView({
           // A resume runs without new user messages: main substitutes the
           // parked wire state for the (empty) history.
           if (pending.length === 0 && !resumeNext) break
+          // Queued messages outrank a resume: they are the user's newer
+          // intent, so the iteration flushes them as an ordinary fresh turn
+          // (main drops the parked state at its start; the clear below
+          // removes the offer). A resume never carries user messages.
+          if (resumeNext && pending.length > 0) {
+            resumeNext = false
+          }
+          // This iteration starts a FRESH turn: main drops any parked
+          // continuation at its start, so the offer (and its accumulated
+          // round count) dies here too — including a mid-pass fork (raced
+          // steering after a pause, or the resume→fresh flip above).
+          if (!resumeNext) {
+            clearPausedOffer(conversationId)
+          }
 
           const status = await window.api?.oauthStatus?.()
           const model = status?.selectedModel || status?.models?.[0]?.id
@@ -677,6 +695,12 @@ export default function KimiWebView({
             streamWaitersRef.current.delete(requestId)
             requestConvRef.current.delete(requestId)
             streamsRef.current.delete(conversationId)
+            // Main no longer holds the parked turn (an app restart or a
+            // raced fresh start consumed it): the offer must not survive
+            // its own refusal — a later Continue would fail the same way.
+            if (startResult?.code === 'no_paused_turn') {
+              clearPausedOffer(conversationId)
+            }
             // The 100%-gate refusal (classified by the code, never the
             // text) lists generic remedies; when a collapsed region exists
             // the in-app one is compaction — name it (main stays ignorant
@@ -752,6 +776,7 @@ export default function KimiWebView({
               }
               clearTurnRefs()
             })
+            clearPausedOffer(conversationId)
             throw error
           }
 
@@ -790,7 +815,7 @@ export default function KimiWebView({
                 const nextMap = new Map(prev)
                 nextMap.set(conversationId, {
                   rounds: (prior?.rounds ?? 0) + (outcome.iterations ?? 0),
-                  windows: (prior?.windows ?? 0) + 1
+                  hasReply: (prior?.hasReply ?? false) || outcome.text.length > 0
                 })
                 return nextMap
               })
@@ -819,6 +844,7 @@ export default function KimiWebView({
               }
               clearTurnRefs()
             })
+            clearPausedOffer(conversationId)
             break
           }
 
@@ -844,6 +870,7 @@ export default function KimiWebView({
               }
               clearTurnRefs()
             })
+            clearPausedOffer(conversationId)
             setSendError({
               convId: conversationId,
               message: 'Unexpected API response',
@@ -884,6 +911,9 @@ export default function KimiWebView({
             return updated
           })
           if (!next) break
+          // A converged turn leaves nothing to continue: a resume that ran
+          // to completion must not re-offer the finished turn.
+          clearPausedOffer(conversationId)
           setSendError((prev) => (prev && prev.convId === conversationId ? null : prev))
           if (conversationRef.current?.id === conversationId) {
             setActiveConversation(next)
@@ -1788,9 +1818,10 @@ export default function KimiWebView({
       {visiblePausedTurn && activeConversation && (
         <div className="send-error paused-notice" role="status">
           <span>
-            ⏸ The turn paused at the iteration budget ({visiblePausedTurn.rounds} tool rounds
-            {visiblePausedTurn.windows > 1 ? `, ${visiblePausedTurn.windows} windows` : ''}). The
-            partial reply is saved — continue where it stopped, or send a new message.
+            ⏸ The turn paused at the iteration budget ({visiblePausedTurn.rounds} tool rounds).{' '}
+            {visiblePausedTurn.hasReply
+              ? 'The partial reply is saved — continue where it stopped, or send a new message.'
+              : 'No reply text yet — continuing lets the turn finish.'}
           </span>
           <button
             className="paused-continue"
