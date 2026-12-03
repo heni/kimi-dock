@@ -1517,6 +1517,17 @@ async function runChatStream(
         } catch {
           // workspace unset
         }
+      },
+      // One [tool] line per dispatch (RC §7 observability): chat, tool, key
+      // argument, outcome with the reason, duration, result size — never
+      // file contents or command output.
+      logTool: (entry) => {
+        const arg = entry.arg === '-' ? '' : ` ${entry.arg}`
+        const detail = entry.detail !== undefined ? `: ${entry.detail}` : ''
+        logService(
+          'tool',
+          `chat=${chatId} ${entry.name}${arg} → ${entry.outcome}${detail} (${String(entry.durationMs)}ms, ${String(entry.resultBytes)}B)`
+        )
       }
     }
     let toolCallsSeen = 0

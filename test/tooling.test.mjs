@@ -702,3 +702,145 @@ test('run without a gate refusal executes and reports the run to the journal', a
   assert.equal(runs.length, 1)
   assert.equal(runs[0].source, 'tool')
 })
+
+// --- [tool] call logging (deps.logTool) ----------------------------------------
+// Every dispatch reports one entry: name, key argument, outcome
+// (ok / refused / error), duration, result size — the forensic record for
+// "the model claimed a call that never happened" (service.log [tool]).
+
+test('logTool: a plain-text success (read) reports ok with the key argument', async () => {
+  const chatDir = makeChatDir({ 'main.go': 'package main\n' })
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+  const result = await dispatch(deps, 'read', { path: 'main.go' })
+  assert.equal(entries.length, 1)
+  const [entry] = entries
+  assert.equal(entry.name, 'read')
+  assert.equal(entry.arg, 'main.go')
+  assert.equal(entry.outcome, 'ok')
+  assert.equal(entry.detail, undefined)
+  assert.ok(entry.durationMs >= 0)
+  assert.equal(entry.resultBytes, Buffer.byteLength(result, 'utf8'))
+})
+
+test('logTool: a write success reports ok; the wire result carries no refused flag', async () => {
+  const chatDir = makeChatDir()
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+  const result = await dispatch(deps, 'write', { path: 'a.txt', content: 'x' })
+  assert.equal(JSON.parse(result).written, true)
+  assert.equal(JSON.parse(result).refused, undefined)
+  assert.equal(entries.length, 1)
+  assert.equal(entries[0].name, 'write')
+  assert.equal(entries[0].arg, 'a.txt')
+  assert.equal(entries[0].outcome, 'ok')
+})
+
+test('logTool: policy refusals report refused with the reason and the wire marker', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'x\n' })
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+
+  const outWrite = await dispatch(deps, 'write', { path: '.out/x.txt', content: 'x' })
+  assert.equal(JSON.parse(outWrite).refused, true, 'refusals are marked on the wire')
+
+  const jailRun = await dispatch(deps, 'run', { cmd: 'echo hi' }) // jailUsable: false
+  assert.equal(JSON.parse(jailRun).refused, true)
+
+  const nested = await dispatch(deps, 'search', { pattern: '(x+)+' })
+  assert.equal(JSON.parse(nested).refused, true)
+
+  assert.equal(entries.length, 3)
+  assert.deepEqual(
+    entries.map((e) => [e.name, e.arg, e.outcome]),
+    [
+      ['write', '.out/x.txt', 'refused'],
+      ['run', 'echo hi', 'refused'],
+      ['search', '(x+)+', 'refused']
+    ]
+  )
+  assert.match(entries[0].detail, /machine-written/)
+  assert.match(entries[1].detail, /bubblewrap/)
+  assert.match(entries[2].detail, /nested quantifiers/)
+})
+
+test('logTool: the concurrency gate and the .tools/ quota report refused', async () => {
+  const chatDir = makeChatDir({ 'main.go': 'package main\n' })
+  const entries = []
+  const { deps } = makeDeps(chatDir, {
+    jailUsable: true,
+    logTool: (entry) => entries.push(entry),
+    runGate: () =>
+      'Refused: the global run concurrency limit (runMaxConcurrentGlobal=4) is reached',
+    checkServiceWrite: () => 'Refused: the .tools/ layer would exceed its budget'
+  })
+  await dispatch(deps, 'run', { cmd: 'echo hi' })
+  await dispatch(deps, 'write', { path: '.tools/h.sh', content: 'x' })
+  assert.deepEqual(
+    entries.map((e) => [e.name, e.outcome]),
+    [
+      ['run', 'refused'],
+      ['write', 'refused']
+    ]
+  )
+  assert.match(entries[0].detail, /runMaxConcurrentGlobal/)
+  assert.match(entries[1].detail, /would exceed/)
+})
+
+test('logTool: plain errors report error and carry no refused wire marker', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'x\n' })
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+
+  const missing = await dispatch(deps, 'read', { path: 'nope.txt' })
+  assert.equal(JSON.parse(missing).refused, undefined, 'errors are not marked refused')
+
+  await dispatch(deps, 'write', { content: 'x' }) // no path
+  await dispatch(deps, 'get_run_output', {})
+  await dispatch(deps, 'nope', {})
+
+  assert.deepEqual(
+    entries.map((e) => [e.name, e.arg, e.outcome]),
+    [
+      ['read', 'nope.txt', 'error'],
+      ['write', '-', 'error'],
+      ['get_run_output', '-', 'error'],
+      ['nope', '-', 'error']
+    ]
+  )
+  assert.match(entries[0].detail, /ENOENT/)
+  assert.match(entries[1].detail, /path must be a non-empty string/)
+  assert.match(entries[2].detail, /No runs recorded/)
+  assert.match(entries[3].detail, /Unknown tool/)
+})
+
+test('logTool: the default read path logs as the root manifest argument', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'x\n' })
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+  const result = await dispatch(deps, 'read', {})
+  assert.equal(JSON.parse(result).files.length, 1, 'manifest success')
+  assert.equal(entries[0].arg, '.')
+  assert.equal(entries[0].outcome, 'ok')
+})
+
+test('logTool: long key arguments are truncated for the log line', async () => {
+  const chatDir = makeChatDir()
+  const entries = []
+  const { deps } = makeDeps(chatDir, { logTool: (entry) => entries.push(entry) })
+  const longPath = `${'d/'.repeat(80)}file.txt`
+  await dispatch(deps, 'write', { path: longPath, content: 'x' })
+  assert.equal(entries[0].arg.length, 101, '100 chars + ellipsis')
+  assert.ok(entries[0].arg.endsWith('…'))
+})
+
+test('logTool: a throwing logTool never breaks the dispatch', async () => {
+  const chatDir = makeChatDir({ 'a.txt': 'content here\n' })
+  const { deps } = makeDeps(chatDir, {
+    logTool: () => {
+      throw new Error('log sink exploded')
+    }
+  })
+  const result = await dispatch(deps, 'read', { path: 'a.txt' })
+  assert.ok(result.includes('content here'), 'the tool result survives a logging failure')
+})

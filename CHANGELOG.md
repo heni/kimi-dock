@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.9] - 2026-12-03
+
+### Added
+
+- **Tool-call logging** (forensic gap: a chat model twice reported writing
+  a file that never reached the disk, and the service log — which records
+  streams, runs, disk and compaction events — had no tool-call record to
+  check the claim against): every tool dispatch now writes one `[tool]`
+  line to `service.log` — chat id, tool name, the key argument (path /
+  command / pattern, truncated to 100 chars), the outcome
+  (`ok` / `refused: <reason>` / `error: <reason>`), the duration and the
+  result size in bytes. File contents and command output are never logged.
+  Policy refusals are now marked on the wire (`{"error": …, "refused": true}`)
+  so the log's refused/error classification reads a field, not the message
+  wording. The reporting hook lives in the tooling dispatcher
+  (`deps.logTool`), so a logging failure can never break the tool call
+  itself.
+
 ## [3.10.8] - 2026-12-03
 
 ### Added
