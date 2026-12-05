@@ -33,6 +33,7 @@
     "../src/main/diskWatchdog.ts",
     "../src/main/procRegistry.ts",
     "../src/main/contextCompact.ts",
+    "../src/main/stateSnapshot.ts",
     "../src/renderer/src/utils/contextAssembly.ts"
   ]
 }

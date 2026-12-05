@@ -138,6 +138,32 @@ export function listEntries(root: string, relDir: string): WorkspaceEntry[] {
   return entries
 }
 
+// Dot-entries of one directory level (the hidden service classes), for the
+// [app state] snapshot (design doc 2026-12-05 §6 F1): directories carry a
+// shallow entry count, files carry null. Same confinement as listEntries.
+export function listDotEntries(
+  root: string,
+  relDir: string
+): Array<{ name: string; isDirectory: boolean; entries: number | null }> {
+  const dir = resolveInWorkspace(root, relDir === '' ? '.' : relDir)
+  const dirents = fs.readdirSync(dir, { withFileTypes: true })
+  const result: Array<{ name: string; isDirectory: boolean; entries: number | null }> = []
+  for (const dirent of dirents) {
+    if (!dirent.name.startsWith('.')) continue
+    let entries: number | null = null
+    if (dirent.isDirectory()) {
+      try {
+        entries = fs.readdirSync(path.join(dir, dirent.name)).length
+      } catch {
+        // unreadable — reported as null
+      }
+    }
+    result.push({ name: dirent.name, isDirectory: dirent.isDirectory(), entries })
+  }
+  result.sort((a, b) => a.name.localeCompare(b.name))
+  return result
+}
+
 // Flat recursive file list (dot-entries filtered at every level), paths
 // relative to relDir with posix separators. Capped in depth and count — the
 // artifact panel of a chat directory is small by design.

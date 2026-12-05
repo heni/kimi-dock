@@ -33,6 +33,7 @@ import {
 } from './clipboard'
 import {
   listEntries,
+  listDotEntries,
   listFilesRecursive,
   readTextFile,
   writeTextFile,
@@ -55,6 +56,7 @@ import {
   LastRun
 } from './tooling'
 import { ContextCalibrator, countContextChars, gateContext, estimateTokens } from './contextMeter'
+import { buildStateBlock, appendStateBlock, DirectoryState } from './stateSnapshot'
 import { bwrapUsable, killProcessGroup } from './runJail'
 import { offloadToOut } from './outOffload'
 import { BUDGET_PARAMS, resolveBudgets, sanitizeBudgets, coerceBudgets } from './budgets'
@@ -1133,6 +1135,34 @@ function applyChatRules(
   messages.unshift({ role: 'system', content: `## Chat rules (.rules.md)\n${rulesText}` })
 }
 
+// The [app state] block joins EVERY request fresh from disk (design doc
+// 2026-12-05 §6 F1/F2): date + top-level snapshot, appended as the last
+// message. Collected through the workspace gateway (one readdir of the top
+// level, never a recursive walk — Q1); a missing chat directory is a named
+// state, not an error. Skipped on a resumed turn for the same reason as the
+// rules note: the parked wire state already carries the block from the
+// turn's start.
+function applyStateSnapshot(
+  body: Record<string, unknown>,
+  chatDir: string,
+  maxEntries: number
+): void {
+  const now = new Date()
+  const dateLocal = now.toLocaleDateString('en-CA')
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone
+  let state: DirectoryState
+  try {
+    state = {
+      kind: 'present',
+      entries: listEntries(chatDir, '.'),
+      hidden: listDotEntries(chatDir, '.')
+    }
+  } catch {
+    state = { kind: 'missing' }
+  }
+  appendStateBlock(body, buildStateBlock({ dateLocal, timeZone, state, maxEntries }))
+}
+
 function toolingBudgets(values: Record<string, number | boolean>): ToolingBudgets {
   const n = (key: string): number => values[key] as number
   const rangeMax = (key: string): number => BUDGET_PARAMS.find((p) => p.name === key)?.max ?? 0
@@ -1711,6 +1741,7 @@ ipcMain.handle('kimi-api-stream-start', async (event, payload: unknown) => {
     // system message (not replaced) — re-applying would duplicate it.
     if (pausedTurnUserText === null) {
       applyChatRules(payload.body, chatDir, budgetValues['rulesMaxBytes'] as number)
+      applyStateSnapshot(payload.body, chatDir, budgetValues['stateSnapshotMaxEntries'] as number)
     }
     // Interim context gate (design doc 2026-11-29 §10 T1): the assembled
     // request is measured BEFORE anything is dispatched; at ≥ the named

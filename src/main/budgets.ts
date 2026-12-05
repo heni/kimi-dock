@@ -240,6 +240,15 @@ export const BUDGET_PARAMS: readonly BudgetParam[] = [
     max: 256 * KIB,
     unit: 'chars'
   },
+  {
+    name: 'stateSnapshotMaxEntries',
+    axis: 'context',
+    kind: 'int',
+    def: 100,
+    min: 10,
+    max: 1000,
+    unit: 'entries'
+  },
   // --- tasks axis ---
   {
     name: 'turnMaxIterations',
