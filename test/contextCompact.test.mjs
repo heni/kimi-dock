@@ -26,6 +26,7 @@ test('the summarizer prompt demands the sections, the language rule, the limit a
     '## Open questions',
     '## Current state',
     'no instructions',
+    'mark that claim as unverified',
     'Output ONLY the summary text'
   ]) {
     assert.ok(prompt.includes(needle), `missing: ${needle}`)

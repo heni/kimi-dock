@@ -19,6 +19,7 @@ import {
   revertToPending,
   settleInterruptedTurn,
   settleTurnOutcome,
+  TOOLING_SYSTEM_LAYER,
   toApiMessages
 } from '../.tmp/unit-build/renderer/src/utils/chatFlow.js'
 
@@ -247,4 +248,10 @@ test('settleInterruptedTurn leaves a clean conversation untouched', () => {
   let conv = appendUserMessage(emptyConversation, { id: 'm1', content: 'a', now: 200 })
   conv = applyAssistantReply(conv, ['m1'], { id: 'r1', content: 'A', now: 300 })
   assert.equal(settleInterruptedTurn(conv, 4000), null)
+})
+
+test('the tooling system layer pins the grounding rules', () => {
+  for (const needle of ['[app state]', 'never from memory', 'hypothesis']) {
+    assert.ok(TOOLING_SYSTEM_LAYER.includes(needle), `missing: ${needle}`)
+  }
 })
