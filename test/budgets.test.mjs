@@ -33,6 +33,9 @@ test('the registry holds every parameter in range of its own default', () => {
   assert.equal(byName.get('runMaxOutputBytes').def, 1024 * 1024)
   assert.equal(byName.get('turnMaxIterations').def, 30)
   assert.equal(byName.get('diskBounds.enabled').def, true)
+  assert.equal(byName.get('stateSnapshotMaxEntries').def, 100)
+  assert.equal(byName.get('stateSnapshotMaxEntries').min, 10)
+  assert.equal(byName.get('stateSnapshotMaxEntries').max, 1000)
 })
 
 test('no overrides → defaults, no warnings', () => {

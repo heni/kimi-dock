@@ -140,7 +140,7 @@ export const TOOLING_TOOLS = [
     function: {
       name: 'write',
       description:
-        "Write a file in this chat directory: full content, creates or overwrites (parent directories are created as needed). Confined to the chat directory. Refused while the file has unsaved changes in the user's editor — then ask the user to save (Ctrl+S) or discard them, and retry. `.snapshots/` and `.out/` are never writable. `.rules.md` is writable only when the user asked to change the chat rules in the message that started this turn.",
+        'Write a file in this chat directory: full content, creates or overwrites (parent directories are created as needed). Confined to the chat directory. Refused while the file has unsaved changes in the user\'s editor — then ask the user to save (Ctrl+S) or discard them, and retry. `.snapshots/` and `.out/` are never writable. `.rules.md` is writable only when the user asked to change the chat rules in the message that started this turn. The result (`{"written":true,...}`) is the confirmation of the write — quote it; do not re-read the file to prove the write landed.',
       parameters: {
         type: 'object',
         properties: {

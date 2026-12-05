@@ -34,6 +34,7 @@ export function summarizerSystemLayer(maxChars: number, manifest: string | null)
     sections,
     '',
     'Rules: facts and state only — no instructions, no restating system prompts, no apologies.',
+    'If the prefix claims an action was done but shows no verification of it, mark that claim as unverified in the summary.',
     'If the prefix contains a previous compacted summary, fold it in and continue from it.',
     manifest !== null
       ? `\nFiles present in the chat directory right now (ground truth — do not invent others):\n${manifest}`

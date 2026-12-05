@@ -8,7 +8,11 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { resolveInWorkspaceReal, canonicalWorkspaceRel } from '../.tmp/unit-build/main/workspace.js'
+import {
+  resolveInWorkspaceReal,
+  canonicalWorkspaceRel,
+  listDotEntries
+} from '../.tmp/unit-build/main/workspace.js'
 
 // A scratch workspace: root/chat with a real file, plus an "outside"
 // directory that symlinks may point at.
@@ -165,6 +169,52 @@ test('canonicalWorkspaceRel: an escape key throws', () => {
   const { base, chat } = setup()
   try {
     assert.throws(() => canonicalWorkspaceRel(chat, '../x'), /outside the workspace/)
+  } finally {
+    cleanup(base)
+  }
+})
+
+test('listDotEntries: hidden directories carry a shallow entry count, hidden files carry null', () => {
+  const { base, chat } = setup()
+  try {
+    fs.mkdirSync(path.join(chat, '.tools'))
+    fs.writeFileSync(path.join(chat, '.tools', 'a.sh'), '')
+    fs.writeFileSync(path.join(chat, '.tools', 'b.sh'), '')
+    fs.writeFileSync(path.join(chat, '.rules.md'), 'rules')
+    assert.deepEqual(listDotEntries(chat, '.'), [
+      { name: '.rules.md', isDirectory: false, entries: null },
+      { name: '.tools', isDirectory: true, entries: 2 }
+    ])
+  } finally {
+    cleanup(base)
+  }
+})
+
+test('listDotEntries: non-hidden entries are skipped', () => {
+  const { base, chat } = setup()
+  try {
+    // setup() already placed the visible real.txt in the chat directory.
+    fs.mkdirSync(path.join(chat, 'visible-dir'))
+    fs.writeFileSync(path.join(chat, '.hidden'), '')
+    assert.deepEqual(
+      listDotEntries(chat, '.').map((entry) => entry.name),
+      ['.hidden']
+    )
+  } finally {
+    cleanup(base)
+  }
+})
+
+test('listDotEntries: the result is sorted by name', () => {
+  const { base, chat } = setup()
+  try {
+    fs.writeFileSync(path.join(chat, '.zeta'), '')
+    fs.mkdirSync(path.join(chat, '.mid'))
+    fs.writeFileSync(path.join(chat, '.alpha'), '')
+    assert.deepEqual(
+      listDotEntries(chat, '.').map((entry) => entry.name),
+      ['.alpha', '.mid', '.zeta']
+    )
   } finally {
     cleanup(base)
   }

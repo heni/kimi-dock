@@ -5,6 +5,45 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.10.11] - 2026-12-05
+
+### Added
+
+- **`[app state]` block in every offline-chat request** (design doc
+  2026-12-05, after the 2026-12-03 incident: the model reported a file
+  that never existed, with invented sizes, and claimed manifest checks it
+  never ran): main appends a fresh machine-read snapshot as the last
+  message of every request — the current date (with timezone) and the
+  chat directory's top level (entry names, kinds, file sizes; hidden
+  service classes aggregated to one line each; a missing directory named
+  explicitly). No recursive walk — depth belongs to the `read` tool.
+  Truncation past the new `stateSnapshotMaxEntries` budget (default 100)
+  is explicit ("… and N more entries — call read() for the full
+  manifest"). The block rides the request only — it is never persisted
+  to the transcript, so it can never go stale.
+- **Grounding core in the persistent system layer**: claims about files
+  (existence, content, sizes, check results) come only from tool results
+  and the `[app state]` block in the current request; numbers come from
+  tool-result headers, never from memory or arithmetic; an action counts
+  as done only when its result is in the turn's context; confirmed vs
+  hypothesis vs could-not-verify is stated plainly; the `[app state]`
+  block overrides anything the model remembers.
+- **`tooling_rules()` additions**: verify-after-write (the write result
+  is the proof — quote it, never re-read to prove; an invented report is
+  checkable against the `[tool]` service log), the
+  confirmed/hypothesis/unverifiable split, and the `[app state]` block
+  contract (what it replaces — memory of earlier turns; what it does not
+  — file contents, only `read`).
+- **Compaction summarizer marks the unverified**: if the prefix claims an
+  action was done without showing its verification, the summary must
+  mark that claim as unverified.
+
+### Changed
+
+- The `write` tool description now states that its result is the
+  confirmation of the write — the model should quote it, not re-read the
+  file to prove it landed.
+
 ## [3.10.10] - 2026-12-04
 
 ### Changed
